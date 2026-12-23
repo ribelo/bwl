@@ -1,0 +1,1871 @@
+/// The headless Phase 1 compositor: [[Server]], [[ShmStore]], [[SurfaceTable]] and [[SeatState]] behind
+/// eight Wayland globals.
+///
+/// The caller loops on [[Compositor.step]] and reads its events; between steps it captures windows and
+/// injects input. Replies and injected input are queued, and the next step sends them.
+///
+/// Two rules keep client mistakes local. A protocol violation is a private `Fault`, which ends that client
+/// only. And every resource a client creates is recorded with its owner, so a disconnect releases all of it
+/// however the connection ended.
+///
+/// Pasting writes to a pipe the client chose. A client that closes its end between the poll and the write
+/// raises `SIGPIPE`, so the program should call `std.sys.Process.ignore_sigpipe` at startup.
+namespace bwl
+
+/// The globals' registry names are their positions here, from 1.
+priv const GLOBAL_COUNT: u32 = 8
+
+/// Marks the poll tokens of clipboard transfers. Client tokens stay below it.
+priv const TRANSFER_TOKEN_BASE: u64 = 0xC000_0000_0000_0000u64
+
+/// A pipe reported writable has room for at least one page.
+priv const TRANSFER_CHUNK: u64 = 4096
+
+/// Most unfinished clipboard transfers one client may have.
+priv const MAX_CLIENT_TRANSFERS: u64 = 64
+
+priv const KEY_REPEAT_RATE: i32 = 25
+priv const KEY_REPEAT_DELAY_MS: i32 = 600
+
+/// Pixel limit of one capture, as [[ShmStore.composite_layers]] has it.
+priv const MAX_CANVAS_PIXELS: u64 = MAX_CANVAS_BYTES / 4
+
+/// A protocol violation: the arguments of `wl_display.error`.
+@derive(std.Eq, std.Show)
+priv struct Fault {
+    object: u32
+    code: u32
+    message: str
+}
+
+/// The object a request was sent to.
+@derive(Copy)
+priv struct Target {
+    client: ClientId
+    object: u32
+    version: u32
+    tag: u64
+}
+
+/// What the compositor knows of a `wl_surface` beyond its [[SurfaceState]].
+@derive(Copy)
+priv struct SurfaceRec {
+    client: ClientId
+    surface: SurfaceId
+    /// The tag of the client's objects for this surface. It outlives `surface`, which is replaced when
+    /// the client destroys a role object and may assign the role anew.
+    slot: u64
+    surface_obj: u32
+    /// The role the `wl_surface` keeps for life.
+    role: SurfaceRole = .Unassigned
+    wm_base_obj: u32 = 0
+    /// The live `xdg_surface`, or `0`.
+    xdg_obj: u32 = 0
+    /// The live `xdg_toplevel`, `xdg_popup` or `wl_subsurface`, or `0`.
+    role_obj: u32 = 0
+    pending_scale: i32 = 1
+    scale: i32 = 1
+    /// Whether `WindowMapped` was reported and `WindowUnmapped` was not.
+    announced: bool = false
+    /// Counts what changed anywhere in the window: root, sub-surfaces and popups.
+    damage_seq: u64 = 0
+}
+
+/// A `wl_buffer` and its owner. `obj` is `0` once the client destroyed it; the pixels stay until no
+/// surface uses them.
+@derive(Copy)
+priv struct BufferRec {
+    client: ClientId
+    obj: u32
+}
+
+@derive(Copy)
+priv struct PositionerRec {
+    client: ClientId
+    state: XdgPositionerState
+}
+
+priv struct SourceRec {
+    client: ClientId
+    mime_types: Vec<str>
+}
+
+@derive(Copy)
+priv struct OutputRec {
+    client: ClientId
+    obj: u32
+}
+
+/// Clipboard bytes on their way into a client's descriptor, which the transfer owns.
+priv struct Transfer {
+    id: u64
+    client: ClientId
+    fd: i32
+    data: Vec<u8>
+    sent: u64
+}
+
+/// A decoded request of any interface the compositor creates objects of.
+priv enum Request {
+    Display(bwl.proto.wayland.WlDisplayRequest)
+    Registry(bwl.proto.wayland.WlRegistryRequest)
+    Compositor(bwl.proto.wayland.WlCompositorRequest)
+    Region(bwl.proto.wayland.WlRegionRequest)
+    Subcompositor(bwl.proto.wayland.WlSubcompositorRequest)
+    Subsurface(bwl.proto.wayland.WlSubsurfaceRequest)
+    Shm(bwl.proto.wayland.WlShmRequest)
+    ShmPool(bwl.proto.wayland.WlShmPoolRequest)
+    Buffer(bwl.proto.wayland.WlBufferRequest)
+    Surface(bwl.proto.wayland.WlSurfaceRequest)
+    Seat(bwl.proto.wayland.WlSeatRequest)
+    Pointer(bwl.proto.wayland.WlPointerRequest)
+    Keyboard(bwl.proto.wayland.WlKeyboardRequest)
+    Touch(bwl.proto.wayland.WlTouchRequest)
+    Output(bwl.proto.wayland.WlOutputRequest)
+    DataManager(bwl.proto.wayland.WlDataDeviceManagerRequest)
+    DataSource(bwl.proto.wayland.WlDataSourceRequest)
+    DataDevice(bwl.proto.wayland.WlDataDeviceRequest)
+    DataOffer(bwl.proto.wayland.WlDataOfferRequest)
+    WmBase(bwl.proto.xdg_shell.XdgWmBaseRequest)
+    Positioner(bwl.proto.xdg_shell.XdgPositionerRequest)
+    XdgSurface(bwl.proto.xdg_shell.XdgSurfaceRequest)
+    Toplevel(bwl.proto.xdg_shell.XdgToplevelRequest)
+    Popup(bwl.proto.xdg_shell.XdgPopupRequest)
+    TextInputManager(bwl.proto.text_input_v3.ZwpTextInputManagerV3Request)
+    TextInput(bwl.proto.text_input_v3.ZwpTextInputV3Request)
+}
+
+/// One request and what it takes out of the receive buffer.
+priv struct Decoded {
+    request: Request
+    bytes: u64
+    fds: u64
+}
+
+/// A running compositor.
+pub linear struct Compositor {
+    pub config: CompositorConfig
+    priv server: Server
+    priv shm: ShmStore
+    priv surfaces: SurfaceTable
+    priv seat: SeatState
+    /// Every live surface by `SurfaceId`.
+    priv recs: Map<u64, SurfaceRec>
+    /// The current `SurfaceId` of each slot.
+    priv slots: Map<u64, u64>
+    /// The owner of every pool the client has not destroyed, by `PoolId`.
+    priv pools: Map<u64, ClientId>
+    priv buffers: Map<u64, BufferRec>
+    /// Buffers without a `wl_buffer` whose pixels a surface still uses.
+    priv zombies: Vec<u64>
+    priv positioners: Map<u64, PositionerRec>
+    priv sources: Map<u64, SourceRec>
+    priv outputs: Vec<OutputRec>
+    priv transfers: Vec<Transfer>
+    priv next_transfer: u64
+    /// Tags slots, positioners and data sources.
+    priv next_tag: u64
+    /// Changes with the selection, so that an offer of an earlier one yields nothing.
+    priv selection_gen: u64
+    /// The time of the last step.
+    priv now_ms: u32
+    priv events: Vec<ServerEvent>
+}
+
+/// Listens on `path`, an absolute socket path that must not exist yet. Clients reach it with
+/// `WAYLAND_DISPLAY` set to the path, or to its last part when `XDG_RUNTIME_DIR` names its directory.
+pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.Poller) -> Compositor
+    needs { std.sys.Poll, std.sys.Random, SocketIo } fails { std.sys.IoError } {
+    let server = Server.bind(path, mut poller)?
+    Compositor {
+        config: config.clone(),
+        server: move server,
+        shm: ShmStore.new(),
+        surfaces: SurfaceTable.new(),
+        seat: SeatState.new(config.focus_policy),
+        recs: Map.new(),
+        slots: Map.new(),
+        pools: Map.new(),
+        buffers: Map.new(),
+        zombies: [],
+        positioners: Map.new(),
+        sources: Map.new(),
+        outputs: [],
+        transfers: [],
+        next_transfer: 0,
+        next_tag: 1,
+        selection_gen: 0,
+        now_ms: 0,
+        events: [],
+    }
+}
+
+/// Runs one turn: sends what is queued, waits up to `timeout_ns` (`.None`: until something happens), and
+/// handles what arrived. `out` is cleared and then holds the turn's events, often none. `now_ms` is the
+/// timestamp clients get with their frame callbacks.
+///
+/// Fails only when the poller or the listening socket does; the events gathered until then are in `out`,
+/// and calling again is safe.
+pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
+    out.clear()
+    c.now_ms = now_ms
+    let events = std.mem.replace(mut c.events, [])
+    let stepped = try c.server.step(mut poller, timeout_ns, mut events)
+    for event in events {
+        match event {
+            .ClientConnected(client) => out.push(.ClientConnected(client))
+            .ClientDisconnected(client) => c.forget_client(mut poller, client, mut out)
+            .MessageReady { client, .. } => c.pump_client(mut poller, client, mut out)
+            .External(ready) => {
+                if !c.advance_transfer(mut poller, ready) {
+                    out.push(.External(ready))
+                }
+            }
+        }
+    }
+    c.events = move events
+    if stepped is .Err(e) {
+        fail e
+    }
+}
+
+/// Disconnects every client, releases everything and removes the socket.
+pub fn Compositor.close(move c: Compositor, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    let Compositor { server, shm, transfers, .. } = move c
+    for t in transfers {
+        end_transfer(mut poller, t.fd)
+    }
+    server.close(mut poller)
+    ShmStore.close(move shm)
+    // The caller may have removed it already.
+    let _ = (try std.sys.Fs.remove(server.socket_path)).ok()
+}
+
+/// Every toplevel, mapped or not, oldest first.
+pub fn Compositor.windows(c: Compositor) -> Vec<WindowSnapshot> {
+    let ids = c.recs.keys()
+    ids.sort()
+    let found: Vec<WindowSnapshot> = []
+    for raw in ids {
+        if c.window_snapshot(SurfaceId { raw }) is .Some(window) {
+            found.push(move window)
+        }
+    }
+    found
+}
+
+/// The toplevel `surface`, or `.None` when it is no longer (or never was) one.
+///
+/// Its size is that of the window geometry if the client set one, else that of its buffer, and `0` while
+/// it has no content. `pid` is `0`, unknown: [[SocketIo]] has no operation for peer credentials.
+pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<WindowSnapshot> {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return .None }
+    let .Some(state) = c.surfaces.get_view(surface) else { return .None }
+    let .Some(toplevel) = state.toplevel else { return .None }
+    let (width, height) = c.window_size(surface, rec.scale)
+    let popup_count: u32 = 0
+    let subsurface_count: u32 = 0
+    for layer in c.surfaces.collect_window_layers(surface) {
+        match c.role_of(layer.surface) {
+            .Popup => popup_count += 1
+            .Subsurface => subsurface_count += 1
+            _ => ()
+        }
+    }
+    .Some(WindowSnapshot {
+        surface_id: surface,
+        client_id: rec.client,
+        wl_surface_obj: rec.surface_obj,
+        pid: 0,
+        app_id: toplevel.app_id.clone(),
+        title: toplevel.title.clone(),
+        parent: toplevel.parent,
+        width,
+        height,
+        damage_seq: rec.damage_seq,
+        mapped: toplevel.mapped,
+        popup_count,
+        subsurface_count,
+    })
+}
+
+/// Draws a toplevel with its sub-surfaces and, if asked, its popups, in buffer pixels. The canvas holds
+/// all of them, so it is larger than the root surface when one sticks out; `(origin_x, origin_y)` is the
+/// canvas's top-left corner seen from the root surface's, and never positive.
+pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popups: bool) -> CapturedWindow
+    fails { CompositorError } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
+    let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
+    if state.toplevel is .None { fail .WindowNotFound { surface } }
+    let .Some(root) = state.committed_buffer else { fail .NoCommittedBuffer { surface } }
+    let .Some(root_buffer) = c.shm.get_buffer(BufferId { raw: root.raw }) else { fail .NoCommittedBuffer { surface } }
+    let items: Vec<CompositeItem> = []
+    for layer in c.surfaces.collect_window_layers(surface) {
+        if include_popups || !c.is_in_popup(layer.surface) {
+            items.push(CompositeItem {
+                buffer: BufferId { raw: layer.buffer.raw },
+                x: scale_coordinate(layer.x, rec.scale),
+                y: scale_coordinate(layer.y, rec.scale),
+            })
+        }
+    }
+    try {
+        let (left, top, width, height) = c.shm.composite_window_bounds(root_buffer.width, root_buffer.height, items)?
+        // Checked before moving the layers: within the limit, no moved coordinate can overflow.
+        if width.to_u64() * height.to_u64() > MAX_CANVAS_PIXELS {
+            fail ShmError.InvalidDimensions
+        }
+        for item in mut items {
+            item.x -= left
+            item.y -= top
+        }
+        let canvas = c.shm.composite_layers(width, height, items)?
+        CapturedWindow { surface_id: surface, damage_seq: rec.damage_seq, origin_x: left, origin_y: top, canvas: move canvas }
+    } catch {
+        e => fail CompositorError.Shm { detail: "$e" },
+    }
+}
+
+/// Types `text` through the client's text input, focusing the surface first. Returns `false` when the
+/// client has none enabled, which is always so for the call that first focuses a surface.
+pub fn Compositor.inject_text(mut c: Compositor, surface: SurfaceId, text: str) -> bool
+    needs { SocketIo } fails { CompositorError } {
+    if text.contains("\0") {
+        fail .InvalidInput { detail: "text holds a NUL" }
+    }
+    let (client, obj) = c.input_target(surface)?
+    let actions: Vec<SeatAction> = []
+    let sent = c.seat.inject_utf8_text(client, surface.raw, obj, text, mut actions)
+    c.send_actions(actions)
+    sent
+}
+
+/// Presses or releases an evdev key. Modifier state is separate: see [[Compositor.inject_modifiers]].
+pub fn Compositor.inject_key(mut c: Compositor, surface: SurfaceId, time_ms: u32, key: u32, pressed: bool)
+    needs { SocketIo } fails { CompositorError } {
+    let (client, obj) = c.input_target(surface)?
+    let actions: Vec<SeatAction> = []
+    c.seat.send_key(client, surface.raw, obj, time_ms, key, pressed, mut actions)
+    c.send_actions(actions)
+}
+
+/// Sets the keyboard modifiers, focusing the surface first.
+pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: ModifierState)
+    needs { SocketIo } fails { CompositorError } {
+    let (client, obj) = c.input_target(surface)?
+    let actions: Vec<SeatAction> = []
+    c.seat.focus_keyboard(client, surface.raw, obj, mut actions)
+    c.seat.send_modifiers(client, mods, mut actions)
+    c.send_actions(actions)
+}
+
+/// Moves the pointer to `(sx, sy)` of exactly `surface`: popups and sub-surfaces above it are not
+/// looked for.
+pub fn Compositor.inject_pointer_move(mut c: Compositor, surface: SurfaceId, time_ms: u32, sx: Fixed, sy: Fixed)
+    needs { SocketIo } fails { CompositorError } {
+    let (client, obj) = c.input_target(surface)?
+    let actions: Vec<SeatAction> = []
+    c.seat.send_pointer_move(client, surface.raw, obj, time_ms, sx, sy, mut actions)
+    c.send_actions(actions)
+}
+
+/// Presses or releases an evdev button at `(sx, sy)`.
+pub fn Compositor.inject_pointer_button(mut c: Compositor, surface: SurfaceId, time_ms: u32, button: u32, pressed: bool, sx: Fixed, sy: Fixed)
+    needs { SocketIo } fails { CompositorError } {
+    let (client, obj) = c.input_target(surface)?
+    let actions: Vec<SeatAction> = []
+    c.seat.send_pointer_button(client, surface.raw, obj, time_ms, button, pressed, sx, sy, mut actions)
+    c.send_actions(actions)
+}
+
+/// Scrolls by `(dx, dy)` at `(sx, sy)`.
+pub fn Compositor.inject_pointer_scroll(mut c: Compositor, surface: SurfaceId, time_ms: u32, dx: Fixed, dy: Fixed, sx: Fixed, sy: Fixed)
+    needs { SocketIo } fails { CompositorError } {
+    let (client, obj) = c.input_target(surface)?
+    let actions: Vec<SeatAction> = []
+    c.seat.send_pointer_scroll(client, surface.raw, obj, time_ms, dx, dy, sx, sy, mut actions)
+    c.send_actions(actions)
+}
+
+/// Makes `data`, under the one type `mime`, the selection clients paste from.
+pub fn Compositor.set_clipboard(mut c: Compositor, mime: str, move data: Vec<u8>) needs { SocketIo } {
+    c.selection_gen += 1
+    let actions: Vec<SeatAction> = []
+    c.seat.set_compositor_clipboard(mime, move data, mut actions)
+    c.send_actions(actions)
+}
+
+/// The bytes set with [[Compositor.set_clipboard]]; `.None` for another type, or while a client owns the
+/// selection.
+pub fn Compositor.get_clipboard(c: Compositor, mime: str) -> Option<view Vec<u8>> {
+    c.seat.get_compositor_clipboard(mime)
+}
+
+/// The types the selection is offered in, whoever owns it.
+pub fn Compositor.clipboard_mimes(c: Compositor) -> Vec<str> {
+    c.seat.clipboard_mimes()
+}
+
+priv fn fault(object: u32, code: u32, message: str) -> Fault {
+    Fault { object, code, message: message.clone() }
+}
+
+/// A request naming an object that does not exist or is of another interface.
+priv fn bad_object(id: u32) -> Fault {
+    fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT, "invalid object $id")
+}
+
+/// A request the interface does not have in any version advertised here.
+priv fn bad_method(at: Target) -> Fault {
+    fault(at.object, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD, "request is newer than the object")
+}
+
+/// Interface and highest version of the global `name`.
+priv fn global_at(name: u32) -> Option<(str, u32)> {
+    match name {
+        1 => .Some((bwl.proto.wayland.WL_COMPOSITOR_INTERFACE, 6))
+        2 => .Some((bwl.proto.wayland.WL_SUBCOMPOSITOR_INTERFACE, 1))
+        3 => .Some((bwl.proto.wayland.WL_SHM_INTERFACE, 1))
+        4 => .Some((bwl.proto.xdg_shell.XDG_WM_BASE_INTERFACE, 6))
+        5 => .Some((bwl.proto.wayland.WL_SEAT_INTERFACE, 9))
+        6 => .Some((bwl.proto.wayland.WL_DATA_DEVICE_MANAGER_INTERFACE, 3))
+        7 => .Some((bwl.proto.wayland.WL_OUTPUT_INTERFACE, 4))
+        8 => .Some((bwl.proto.text_input_v3.ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE, 1))
+        _ => .None
+    }
+}
+
+/// Decodes the request of one whole message to an object of `interface`; `.None` is an unknown opcode.
+priv fn decode_message(interface: str, header: WireHeader, data: [u8], fds: [i32]) -> Option<Decoded> fails { WireError } {
+    let r = WireReader.begin(data, 0, 0)?
+    let .Some(request) = decode_request(interface, header.opcode, mut r, data, fds)? else { return .None }
+    .Some(Decoded { request: move request, bytes: r.end_offset(), fds: r.fd_cursor() })
+}
+
+priv fn decode_request(interface: str, opcode: u16, mut r: WireReader, data: [u8], fds: [i32]) -> Option<Request> fails { WireError } {
+    match interface {
+        "wl_display" =>
+            (bwl.proto.wayland.decode_wl_display_request(opcode, mut r, data, fds)?).map { move q => Request.Display(q) }
+        "wl_registry" =>
+            (bwl.proto.wayland.decode_wl_registry_request(opcode, mut r, data, fds)?).map { move q => Request.Registry(q) }
+        "wl_compositor" =>
+            (bwl.proto.wayland.decode_wl_compositor_request(opcode, mut r, data, fds)?).map { move q => Request.Compositor(q) }
+        "wl_region" =>
+            (bwl.proto.wayland.decode_wl_region_request(opcode, mut r, data, fds)?).map { move q => Request.Region(q) }
+        "wl_subcompositor" =>
+            (bwl.proto.wayland.decode_wl_subcompositor_request(opcode, mut r, data, fds)?).map { move q => Request.Subcompositor(q) }
+        "wl_subsurface" =>
+            (bwl.proto.wayland.decode_wl_subsurface_request(opcode, mut r, data, fds)?).map { move q => Request.Subsurface(q) }
+        "wl_shm" =>
+            (bwl.proto.wayland.decode_wl_shm_request(opcode, mut r, data, fds)?).map { move q => Request.Shm(q) }
+        "wl_shm_pool" =>
+            (bwl.proto.wayland.decode_wl_shm_pool_request(opcode, mut r, data, fds)?).map { move q => Request.ShmPool(q) }
+        "wl_buffer" =>
+            (bwl.proto.wayland.decode_wl_buffer_request(opcode, mut r, data, fds)?).map { move q => Request.Buffer(q) }
+        "wl_surface" =>
+            (bwl.proto.wayland.decode_wl_surface_request(opcode, mut r, data, fds)?).map { move q => Request.Surface(q) }
+        "wl_seat" =>
+            (bwl.proto.wayland.decode_wl_seat_request(opcode, mut r, data, fds)?).map { move q => Request.Seat(q) }
+        "wl_pointer" =>
+            (bwl.proto.wayland.decode_wl_pointer_request(opcode, mut r, data, fds)?).map { move q => Request.Pointer(q) }
+        "wl_keyboard" =>
+            (bwl.proto.wayland.decode_wl_keyboard_request(opcode, mut r, data, fds)?).map { move q => Request.Keyboard(q) }
+        "wl_touch" =>
+            (bwl.proto.wayland.decode_wl_touch_request(opcode, mut r, data, fds)?).map { move q => Request.Touch(q) }
+        "wl_output" =>
+            (bwl.proto.wayland.decode_wl_output_request(opcode, mut r, data, fds)?).map { move q => Request.Output(q) }
+        "wl_data_device_manager" =>
+            (bwl.proto.wayland.decode_wl_data_device_manager_request(opcode, mut r, data, fds)?).map { move q => Request.DataManager(q) }
+        "wl_data_source" =>
+            (bwl.proto.wayland.decode_wl_data_source_request(opcode, mut r, data, fds)?).map { move q => Request.DataSource(q) }
+        "wl_data_device" =>
+            (bwl.proto.wayland.decode_wl_data_device_request(opcode, mut r, data, fds)?).map { move q => Request.DataDevice(q) }
+        "wl_data_offer" =>
+            (bwl.proto.wayland.decode_wl_data_offer_request(opcode, mut r, data, fds)?).map { move q => Request.DataOffer(q) }
+        "xdg_wm_base" =>
+            (bwl.proto.xdg_shell.decode_xdg_wm_base_request(opcode, mut r, data, fds)?).map { move q => Request.WmBase(q) }
+        "xdg_positioner" =>
+            (bwl.proto.xdg_shell.decode_xdg_positioner_request(opcode, mut r, data, fds)?).map { move q => Request.Positioner(q) }
+        "xdg_surface" =>
+            (bwl.proto.xdg_shell.decode_xdg_surface_request(opcode, mut r, data, fds)?).map { move q => Request.XdgSurface(q) }
+        "xdg_toplevel" =>
+            (bwl.proto.xdg_shell.decode_xdg_toplevel_request(opcode, mut r, data, fds)?).map { move q => Request.Toplevel(q) }
+        "xdg_popup" =>
+            (bwl.proto.xdg_shell.decode_xdg_popup_request(opcode, mut r, data, fds)?).map { move q => Request.Popup(q) }
+        "zwp_text_input_manager_v3" =>
+            (bwl.proto.text_input_v3.decode_zwp_text_input_manager_v3_request(opcode, mut r, data, fds)?).map { move q => Request.TextInputManager(q) }
+        "zwp_text_input_v3" =>
+            (bwl.proto.text_input_v3.decode_zwp_text_input_v3_request(opcode, mut r, data, fds)?).map { move q => Request.TextInput(q) }
+        _ => .None
+    }
+}
+
+/// Handles every message `client` has buffered, until none is left or one is a violation.
+priv fn Compositor.pump_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } {
+    while c.server.next_message(client) is .Some(header) {
+        if (try c.handle_message(mut poller, client, header, mut out)) is .Err(e) {
+            c.server.send_protocol_error(mut poller, client, e.object, e.code, e.message)
+        }
+    }
+}
+
+priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, header: WireHeader, mut out: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { Fault } {
+    let (at, message) = {
+        let .Some(conn) = c.server.client_view(client) else { return }
+        let .Some(entry) = conn.objects.get_view(header.object_id) else { fail bad_object(header.object_id) }
+        let decoded = try decode_message(entry.interface, header, conn.buf.rx_bytes_view(), conn.buf.rx_fds_view())
+        let invalid = bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD
+        match move decoded {
+            .Ok(.Some(message)) => (Target { client, object: header.object_id, version: entry.version, tag: entry.tag }, move message)
+            .Ok(.None) => fail fault(header.object_id, invalid, "${entry.interface} has no request ${header.opcode}")
+            .Err(e) => fail fault(header.object_id, invalid, "bad arguments for ${entry.interface} request ${header.opcode}: $e")
+        }
+    }
+    let Decoded { request, bytes, fds } = move message
+    // The request's descriptors are this function's from here on.
+    c.server.consume_rx(client, bytes, fds)
+    match request {
+        .Display(q) => c.on_display(at, q)?
+        .Registry(.Bind { name, id }) => c.bind_global(at, name, id)?
+        .Compositor(q) => c.on_compositor(at, q)?
+        .Region(q) => if q is .Destroy { c.drop_object(at) }
+        .Subcompositor(q) => c.on_subcompositor(at, q)?
+        .Subsurface(q) => c.on_subsurface(at, q, mut out)?
+        .Shm(q) => c.on_shm(at, q)?
+        .ShmPool(q) => c.on_shm_pool(at, q)?
+        .Buffer(.Destroy) => c.destroy_buffer(at)
+        .Surface(q) => c.on_surface(at, q, mut out)?
+        .Seat(q) => c.on_seat(at, q)?
+        .Pointer(q) => c.on_pointer(at, q)?
+        .Keyboard(.Release) => {
+            c.seat.unregister_keyboard(client.raw, at.object)
+            c.drop_object(at)
+        }
+        .Touch(.Release) => c.drop_object(at)
+        .Output(.Release) => {
+            c.outputs.retain({ o => o.client != client || o.obj != at.object })
+            c.drop_object(at)
+        }
+        .DataManager(q) => c.on_data_manager(at, q)?
+        .DataSource(q) => c.on_data_source(at, q)
+        .DataDevice(q) => c.on_data_device(at, q)?
+        .DataOffer(q) => c.on_data_offer(mut poller, at, q)
+        .WmBase(q) => c.on_wm_base(at, q)?
+        .Positioner(q) => c.on_positioner(at, q)?
+        .XdgSurface(q) => c.on_xdg_surface(at, q, mut out)?
+        .Toplevel(q) => c.on_toplevel(at, q, mut out)?
+        .Popup(q) => c.on_popup(at, q, mut out)?
+        .TextInputManager(q) => c.on_text_input_manager(at, q)?
+        .TextInput(q) => c.on_text_input(at, q)?
+    }
+}
+
+/// Queues the events `build` writes for `client`. Events that cannot be encoded are dropped whole, with
+/// their descriptors closed; that takes a client's own string with a NUL inside.
+priv fn Compositor.emit(mut c: Compositor, client: ClientId, build: (mut WireWriter) -> Result<(), WireError>)
+    needs { SocketIo } {
+    let w = WireWriter.new()
+    if build(mut w).is_err() {
+        for fd in w.fds {
+            SocketIo.close_fd(fd)
+        }
+        return
+    }
+    // A client that is gone, or stuck, is reported by the next step.
+    let _ = c.server.queue_writer(client, mut w)
+}
+
+/// Registers the object a request creates under the client's `id`.
+priv fn Compositor.add_object(mut c: Compositor, client: ClientId, id: u32, interface: str, version: u32, tag: u64) fails { Fault } {
+    let added = try c.server.insert_object(client, id, ObjectEntry { interface: interface.clone(), version, tag })
+    if added.is_err() {
+        fail fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT, "invalid new id $id")
+    }
+}
+
+/// Forgets the target of a destructor request.
+priv fn Compositor.drop_object(mut c: Compositor, at: Target) {
+    c.forget_object(at.client, at.object)
+}
+
+priv fn Compositor.forget_object(mut c: Compositor, client: ClientId, id: u32) {
+    // Fails only when the client is gone, and the object with it.
+    let _ = (try c.server.destroy_object(client, id)).ok()
+}
+
+/// The tag of the object an argument names, which must be of `interface`.
+priv fn Compositor.tag_of(c: Compositor, client: ClientId, id: u32, interface: str) -> u64 fails { Fault } {
+    let .Some(conn) = c.server.client_view(client) else { fail bad_object(id) }
+    let .Some(entry) = conn.objects.get_view(id) else { fail bad_object(id) }
+    if entry.interface != interface { fail bad_object(id) }
+    entry.tag
+}
+
+/// The surface behind the `wl_surface` an argument names.
+priv fn Compositor.surface_arg(c: Compositor, client: ClientId, id: u32) -> SurfaceRec fails { Fault } {
+    let slot = c.tag_of(client, id, bwl.proto.wayland.WL_SURFACE_INTERFACE)?
+    match c.rec_of_slot(slot) {
+        .Some(rec) => rec
+        .None => fail bad_object(id)
+    }
+}
+
+priv fn Compositor.rec_of_slot(c: Compositor, slot: u64) -> Option<SurfaceRec> {
+    let .Some(raw) = c.slots.lookup(slot) else { return .None }
+    c.recs.lookup(raw)
+}
+
+/// The surface behind the object a request was sent to.
+priv fn Compositor.target_rec(c: Compositor, at: Target) -> SurfaceRec fails { Fault } {
+    match c.rec_of_slot(at.tag) {
+        .Some(rec) => rec
+        .None => fail bad_object(at.object)
+    }
+}
+
+priv fn Compositor.put_rec(mut c: Compositor, rec: SurfaceRec) {
+    c.recs.insert(rec.surface.raw, rec)
+}
+
+priv fn Compositor.take_tag(mut c: Compositor) -> u64 {
+    let tag = c.next_tag
+    c.next_tag += 1
+    tag
+}
+
+priv fn Compositor.on_display(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlDisplayRequest) needs { SocketIo } fails { Fault } {
+    match q {
+        .Sync(callback) => {
+            c.add_object(at.client, callback, bwl.proto.wayland.WL_CALLBACK_INTERFACE, 1, 0)?
+            let serial = c.seat.next_serial()
+            c.finish_callback(at.client, callback, serial)
+        }
+        .GetRegistry(registry) => {
+            c.add_object(at.client, registry, bwl.proto.wayland.WL_REGISTRY_INTERFACE, 1, 0)?
+            c.emit(at.client) { mut w =>
+                try {
+                    for name in 1..=GLOBAL_COUNT {
+                        if global_at(name) is .Some(global) {
+                            bwl.proto.wayland.encode_wl_registry_global(mut w, registry, name, global.0, global.1)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fires a `wl_callback`, which destroys it.
+priv fn Compositor.finish_callback(mut c: Compositor, client: ClientId, callback: u32, data: u32) needs { SocketIo } {
+    c.emit(client) { mut w => try bwl.proto.wayland.encode_wl_callback_done(mut w, callback, data) }
+    c.forget_object(client, callback)
+}
+
+/// Handles `wl_registry.bind` and sends what the new object starts with.
+priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: UntypedNewId) needs { SocketIo } fails { Fault } {
+    let (client, obj, version) = (at.client, id.id, id.version)
+    let known = match global_at(name) {
+        .Some(global) => global.0 == id.interface && version >= 1 && version <= global.1
+        .None => false
+    }
+    if !known {
+        let invalid = bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT
+        fail fault(at.object, invalid, "invalid global ${id.interface} version $version ($name)")
+    }
+    c.add_object(client, obj, id.interface, version, 0)?
+    match id.interface {
+        "wl_shm" => c.emit(client) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Argb8888))?
+                bwl.proto.wayland.encode_wl_shm_format(mut w, obj, ShmFormat.to_wl(.Xrgb8888))?
+            }
+        }
+        "wl_seat" => {
+            let seat_name = c.config.seat_name.clone()
+            c.emit(client) { mut w =>
+                try {
+                    let both = bwl.proto.wayland.WL_SEAT_CAPABILITY_POINTER | bwl.proto.wayland.WL_SEAT_CAPABILITY_KEYBOARD
+                    bwl.proto.wayland.encode_wl_seat_capabilities(mut w, obj, both)?
+                    if version >= 2 {
+                        bwl.proto.wayland.encode_wl_seat_name(mut w, obj, seat_name)?
+                    }
+                }
+            }
+        }
+        "wl_output" => {
+            c.outputs.push(OutputRec { client, obj })
+            let config = c.config.clone()
+            c.emit(client) { mut w => try put_output(mut w, obj, version, config) }
+        }
+        _ => ()
+    }
+}
+
+/// Describes the one output, 96 pixels to the inch.
+priv fn put_output(mut w: WireWriter, obj: u32, version: u32, config: CompositorConfig) fails { WireError } {
+    let unknown = bwl.proto.wayland.WL_OUTPUT_SUBPIXEL_UNKNOWN.to_i32()
+    let normal = bwl.proto.wayland.WL_OUTPUT_TRANSFORM_NORMAL.to_i32()
+    let (mm_w, mm_h) = (millimetres(config.output_w), millimetres(config.output_h))
+    bwl.proto.wayland.encode_wl_output_geometry(mut w, obj, 0, 0, mm_w, mm_h, unknown, "bwl", "headless", normal)?
+    let flags = bwl.proto.wayland.WL_OUTPUT_MODE_CURRENT | bwl.proto.wayland.WL_OUTPUT_MODE_PREFERRED
+    bwl.proto.wayland.encode_wl_output_mode(mut w, obj, flags, config.output_w, config.output_h, config.output_refresh_mhz)?
+    if version >= 2 {
+        bwl.proto.wayland.encode_wl_output_scale(mut w, obj, config.output_scale)?
+    }
+    if version >= 4 {
+        bwl.proto.wayland.encode_wl_output_name(mut w, obj, config.output_name)?
+    }
+    if version >= 2 {
+        bwl.proto.wayland.encode_wl_output_done(mut w, obj)?
+    }
+}
+
+priv fn millimetres(pixels: i32) -> i32 {
+    (pixels.to_i64() * 254 / 960).to_i32()
+}
+
+priv fn Compositor.on_compositor(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlCompositorRequest) fails { Fault } {
+    match q {
+        .CreateSurface(id) => {
+            let slot = c.take_tag()
+            c.add_object(at.client, id, bwl.proto.wayland.WL_SURFACE_INTERFACE, at.version, slot)?
+            let surface = c.surfaces.create_surface(at.client.raw, id)
+            c.slots.insert(slot, surface.raw)
+            c.put_rec(SurfaceRec { client: at.client, surface, slot, surface_obj: id })
+        }
+        // Regions only guide redrawing and input routing, which this compositor does not do.
+        .CreateRegion(id) => c.add_object(at.client, id, bwl.proto.wayland.WL_REGION_INTERFACE, at.version, 0)?
+        .Release => fail bad_method(at)
+    }
+}
+
+priv fn Compositor.on_shm(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmRequest) needs { std.sys.Fs } fails { Fault } {
+    match q {
+        .CreatePool { id, fd, size } => {
+            let made = try c.shm.create_pool_fd(move std.os.from_raw(fd), size)
+            match made {
+                .Ok(pool) => {
+                    c.pools.insert(pool.raw, at.client)
+                    c.add_object(at.client, id, bwl.proto.wayland.WL_SHM_POOL_INTERFACE, at.version, pool.raw)?
+                }
+                .Err(.InvalidSize) => fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_STRIDE, "invalid pool size $size")
+                .Err(e) => fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_FD, "$e")
+            }
+        }
+        .Release => fail bad_method(at)
+    }
+}
+
+priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmPoolRequest) needs { std.sys.Fs } fails { Fault } {
+    let pool = PoolId { raw: at.tag }
+    match q {
+        .CreateBuffer { id, offset, width, height, stride, format } => {
+            let made = try c.shm.create_buffer(pool, offset, width, height, stride, format)
+            match made {
+                .Ok(buffer) => {
+                    c.buffers.insert(buffer.raw, BufferRec { client: at.client, obj: id })
+                    c.add_object(at.client, id, bwl.proto.wayland.WL_BUFFER_INTERFACE, 1, buffer.raw)?
+                }
+                .Err(.InvalidFormat(raw)) => fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_FORMAT, "invalid format $raw")
+                .Err(e) => fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_STRIDE, "$e")
+            }
+        }
+        .Destroy => {
+            c.pools.remove(pool.raw)
+            // The pool is live as long as its object is.
+            let _ = (try c.shm.destroy_pool(pool)).ok()
+            c.drop_object(at)
+        }
+        .Resize(size) => {
+            if (try c.shm.resize_pool(pool, size)) is .Err(e) {
+                fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_FD, "$e")
+            }
+        }
+    }
+}
+
+/// Handles `wl_buffer.destroy`. The pixels stay for as long as a surface uses them, so a window whose
+/// client destroys buffers early can still be captured.
+priv fn Compositor.destroy_buffer(mut c: Compositor, at: Target) needs { std.sys.Fs } {
+    c.buffers.insert(at.tag, BufferRec { client: at.client, obj: 0 })
+    c.zombies.push(at.tag)
+    c.drop_object(at)
+    c.reap_buffers()
+}
+
+/// Whether a surface shows `buffer` or will once its parent commits.
+priv fn Compositor.is_buffer_shown(c: Compositor, buffer: BufferRef) -> bool {
+    for raw in c.recs.keys_view() {
+        if c.surfaces.get_view(SurfaceId { raw }) is .Some(state) {
+            if state.committed_buffer == .Some(buffer) { return true }
+            if state.cached is .Some(change) && surface_attached(change.buffer) == .Some(buffer) { return true }
+        }
+    }
+    false
+}
+
+/// Whether `buffer` waits for a commit.
+priv fn Compositor.is_buffer_pending(c: Compositor, buffer: BufferRef) -> bool {
+    for raw in c.recs.keys_view() {
+        if c.surfaces.get_view(SurfaceId { raw }) is .Some(state) {
+            if surface_attached(state.pending_buffer) == .Some(buffer) { return true }
+        }
+    }
+    false
+}
+
+/// Frees the destroyed buffers that no surface uses any more.
+priv fn Compositor.reap_buffers(mut c: Compositor) needs { std.sys.Fs } {
+    if c.zombies.is_empty() { return }
+    let waiting = std.mem.replace(mut c.zombies, [])
+    for raw in waiting {
+        let buffer = BufferRef { raw }
+        if c.is_buffer_shown(buffer) || c.is_buffer_pending(buffer) {
+            c.zombies.push(raw)
+        } else {
+            c.free_buffer(raw)
+        }
+    }
+}
+
+priv fn Compositor.free_buffer(mut c: Compositor, raw: u64) needs { std.sys.Fs } {
+    c.buffers.remove(raw)
+    // Fails only for an unknown buffer.
+    let _ = (try c.shm.destroy_buffer(BufferId { raw })).ok()
+}
+
+/// Sends `wl_buffer.release` for buffers a surface let go of, unless another one shows them.
+priv fn Compositor.release_buffers(mut c: Compositor, released: Vec<BufferRef>) needs { SocketIo, std.sys.Fs } {
+    for buffer in released {
+        if c.is_buffer_shown(buffer) { continue }
+        if c.buffers.lookup(buffer.raw) is .Some(rec) && rec.obj != 0 {
+            let obj = rec.obj
+            c.emit(rec.client) { mut w => try bwl.proto.wayland.encode_wl_buffer_release(mut w, obj) }
+        }
+    }
+    c.reap_buffers()
+}
+
+priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSurfaceRequest, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    let rec = c.target_rec(at)?
+    let surface = rec.surface
+    match q {
+        .Destroy => {
+            if rec.xdg_obj != 0 {
+                fail fault(at.object, bwl.proto.wayland.WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, "the xdg_surface is still alive")
+            }
+            c.retire_surface(surface, mut out)
+            c.slots.remove(rec.slot)
+            c.drop_object(at)
+        }
+        .Attach { buffer, x, y } => {
+            if at.version >= 5 && (x != 0 || y != 0) {
+                fail fault(at.object, bwl.proto.wayland.WL_SURFACE_ERROR_INVALID_OFFSET, "attach offset must be 0")
+            }
+            let attached: Option<BufferRef> = match buffer {
+                .Some(id) => .Some(BufferRef { raw: c.tag_of(at.client, id, bwl.proto.wayland.WL_BUFFER_INTERFACE)? })
+                .None => .None
+            }
+            c.check(rec, try c.surfaces.attach(surface, attached, x, y))?
+            c.reap_buffers()
+        }
+        .Damage { x, y, width, height } | .DamageBuffer { x, y, width, height } =>
+            c.check(rec, try c.surfaces.damage(surface, Rect { x, y, width, height }))?
+        .Frame(callback) => {
+            c.add_object(at.client, callback, bwl.proto.wayland.WL_CALLBACK_INTERFACE, 1, 0)?
+            c.check(rec, try c.surfaces.add_frame_callback(surface, callback))?
+        }
+        .Commit => {
+            let done = try c.surfaces.commit(surface)
+            match move done {
+                .Ok(outcome) => c.after_commit(surface, move outcome, mut out)
+                .Err(e) => fail surface_fault(rec, e)
+            }
+        }
+        .SetBufferScale(scale) => {
+            if scale <= 0 {
+                fail fault(at.object, bwl.proto.wayland.WL_SURFACE_ERROR_INVALID_SCALE, "invalid scale $scale")
+            }
+            c.put_rec(SurfaceRec { pending_scale: scale, ..rec })
+        }
+        .SetBufferTransform(transform) => {
+            if transform < 0 || transform > bwl.proto.wayland.WL_OUTPUT_TRANSFORM_FLIPPED_270.to_i32() {
+                fail fault(at.object, bwl.proto.wayland.WL_SURFACE_ERROR_INVALID_TRANSFORM, "invalid transform $transform")
+            }
+        }
+        .SetOpaqueRegion(_) | .SetInputRegion(_) | .Offset { .. } => ()
+        .GetRelease(_) => fail bad_method(at)
+    }
+}
+
+/// Turns a refused operation on `rec` into the violation it is.
+priv fn Compositor.check(_c: Compositor, rec: SurfaceRec, done: Result<(), SurfaceError>) fails { Fault } {
+    if done is .Err(e) {
+        fail surface_fault(rec, e)
+    }
+}
+
+/// The violation behind a refused attach, commit or role request.
+priv fn surface_fault(rec: SurfaceRec, e: SurfaceError) -> Fault {
+    match e {
+        .UnconfiguredBuffer =>
+            fault(rec.xdg_obj, bwl.proto.xdg_shell.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER, "buffer before the first configure")
+        .InvalidRole =>
+            fault(rec.xdg_obj, bwl.proto.xdg_shell.XDG_SURFACE_ERROR_NOT_CONSTRUCTED, "the xdg_surface has no role object")
+        .InvalidAckSerial => fault(rec.xdg_obj, bwl.proto.xdg_shell.XDG_SURFACE_ERROR_INVALID_SERIAL, "no such configure")
+        .InvalidGeometry => fault(rec.role_obj, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_SIZE, "invalid size")
+        .NotFound | .RoleAlreadyAssigned | .InvalidParent | .CycleDetected =>
+            fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_IMPLEMENTATION, "surface request refused: $e")
+    }
+}
+
+/// Tells the client and the caller what a commit of `surface` did.
+priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outcome: CommitOutcome, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    if rec.scale != rec.pending_scale {
+        rec.scale = rec.pending_scale
+        c.put_rec(rec)
+    }
+    c.release_buffers(outcome.released_buffers)
+    if outcome.needs_initial_configure {
+        c.send_configure(surface, true)
+    }
+    if outcome.newly_mapped {
+        c.enter_outputs(rec)
+        if rec.role == .Toplevel {
+            c.announce_window(rec, mut out)
+        }
+    }
+    if outcome.unmapped && rec.announced {
+        c.put_rec(SurfaceRec { announced: false, ..rec })
+        out.push(.WindowUnmapped { surface, client: rec.client })
+        c.refocus(rec)
+    }
+    if outcome.damaged {
+        c.damage_window(surface, mut out)
+    }
+    if c.config.auto_frame_callbacks {
+        c.fire_frames(surface)
+    }
+}
+
+/// Reports a window that got its first content, and gives it its client's focus.
+priv fn Compositor.announce_window(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) needs { SocketIo } {
+    c.put_rec(SurfaceRec { announced: true, ..rec })
+    if c.surfaces.get_view(rec.surface) is .Some(state) {
+        if state.toplevel is .Some(toplevel) {
+            out.push(.WindowMapped {
+                surface: rec.surface, client: rec.client, app_id: toplevel.app_id.clone(), title: toplevel.title.clone(),
+            })
+        }
+    }
+    if c.config.focus_policy == .PerClientSpoofed {
+        c.focus_window(rec)
+    }
+}
+
+priv fn Compositor.focus_window(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    let actions: Vec<SeatAction> = []
+    c.seat.focus_keyboard(rec.client.raw, rec.surface.raw, rec.surface_obj, mut actions)
+    c.send_actions(actions)
+}
+
+/// Moves the focus from the window `gone`, which lost its content, to its client's newest other window.
+priv fn Compositor.refocus(mut c: Compositor, gone: SurfaceRec) needs { SocketIo } {
+    let heir: Option<SurfaceRec> = .None
+    if c.config.focus_policy == .PerClientSpoofed {
+        for rec in c.recs.values_view() {
+            let newer = match heir {
+                .Some(best) => rec.surface.raw > best.surface.raw
+                .None => true
+            }
+            if rec.client == gone.client && rec.announced && rec.surface != gone.surface && newer {
+                heir = .Some(rec)
+            }
+        }
+    }
+    match heir {
+        .Some(rec) => c.focus_window(rec)
+        .None => c.seat.remove_surface(gone.surface.raw)
+    }
+}
+
+/// Counts and reports a change anywhere in the window `surface` belongs to.
+priv fn Compositor.damage_window(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) {
+    let .Some(window) = c.window_of(surface) else { return }
+    let .Some(rec) = c.recs.lookup(window.raw) else { return }
+    if !rec.announced { return }
+    rec.damage_seq += 1
+    c.put_rec(rec)
+    out.push(.WindowDamaged { surface: window, damage_seq: rec.damage_seq })
+}
+
+/// The toplevel at the root of `surface`'s tree of sub-surfaces and popups.
+priv fn Compositor.window_of(c: Compositor, surface: SurfaceId) -> Option<SurfaceId> {
+    let next: Option<SurfaceId> = .Some(surface)
+    while next is .Some(current) {
+        let .Some(state) = c.surfaces.get_view(current) else { return .None }
+        if state.toplevel.is_some() { return .Some(current) }
+        next = surface_tree_parent(state)
+    }
+    .None
+}
+
+/// Whether a popup lies between `surface` and its window, or is `surface` itself.
+priv fn Compositor.is_in_popup(c: Compositor, surface: SurfaceId) -> bool {
+    let next: Option<SurfaceId> = .Some(surface)
+    while next is .Some(current) {
+        let .Some(state) = c.surfaces.get_view(current) else { return false }
+        if state.popup.is_some() { return true }
+        next = surface_tree_parent(state)
+    }
+    false
+}
+
+priv fn Compositor.role_of(c: Compositor, surface: SurfaceId) -> SurfaceRole {
+    match c.surfaces.get_view(surface) {
+        .Some(state) => state.role
+        .None => .Unassigned
+    }
+}
+
+priv fn Compositor.window_size(c: Compositor, surface: SurfaceId, scale: i32) -> (u32, u32) {
+    let .Some(state) = c.surfaces.get_view(surface) else { return (0, 0) }
+    let .Some(content) = state.committed_buffer else { return (0, 0) }
+    if state.window_geometry is .Some(rect) {
+        return (rect.width.to_u32(), rect.height.to_u32())
+    }
+    match c.shm.get_buffer(BufferId { raw: content.raw }) {
+        .Some(buffer) => (buffer.width / scale.to_u32(), buffer.height / scale.to_u32())
+        .None => (0, 0)
+    }
+}
+
+/// A surface coordinate in buffer pixels, clamped, since both factors are the client's.
+priv fn scale_coordinate(v: i32, scale: i32) -> i32 {
+    std.num.clamp(v.to_i64() * scale.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+/// Tells a surface that it is on the output, through every `wl_output` its client bound.
+priv fn Compositor.enter_outputs(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    let bound: Vec<u32> = []
+    for o in c.outputs {
+        if o.client == rec.client { bound.push(o.obj) }
+    }
+    c.emit(rec.client) { mut w =>
+        try {
+            for output in bound {
+                bwl.proto.wayland.encode_wl_surface_enter(mut w, rec.surface_obj, output)?
+            }
+        }
+    }
+}
+
+/// Fires the frame callbacks of `surface` and of the sub-surfaces its commit applied.
+priv fn Compositor.fire_frames(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
+    let todo: Vec<SurfaceId> = [surface]
+    while todo.try_pop() is .Some(id) {
+        if c.surfaces.get_view(id) is .Some(state) {
+            surface_push_children(state, mut todo)
+        }
+        let due = c.surfaces.take_frame_callbacks(id)
+        if due.is_empty() { continue }
+        if c.recs.lookup(id.raw) is .Some(rec) {
+            for callback in due {
+                c.finish_callback(rec.client, callback, c.now_ms)
+            }
+        }
+    }
+}
+
+/// Sends the role's size and an `xdg_surface.configure` to be acknowledged. `initial` adds what a client
+/// must know before its first buffer.
+priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial: bool) needs { SocketIo } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    let (toplevel, popup) = {
+        let .Some(state) = c.surfaces.get_view(surface) else { return }
+        let size: Option<(i32, i32, bool)> = match state.toplevel {
+            .Some(top) => .Some((top.configured_w, top.configured_h, top.activated))
+            .None => .None
+        }
+        (size, state.popup)
+    }
+    let serial = c.seat.next_serial()
+    let scale = c.config.output_scale
+    let surface_version = c.object_version(rec.client, rec.surface_obj)
+    let role_version = c.object_version(rec.client, rec.role_obj)
+    c.emit(rec.client) { mut w =>
+        try {
+            if initial && surface_version >= 6 {
+                bwl.proto.wayland.encode_wl_surface_preferred_buffer_scale(mut w, rec.surface_obj, scale)?
+            }
+            if toplevel is .Some(top) {
+                if initial && role_version >= 5 {
+                    // Maximizing, minimizing and window menus do nothing here.
+                    bwl.proto.xdg_shell.encode_xdg_toplevel_wm_capabilities(mut w, rec.role_obj, [])?
+                }
+                let states: Vec<u8> = []
+                if top.2 {
+                    states.push_u32_le(bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED)
+                }
+                bwl.proto.xdg_shell.encode_xdg_toplevel_configure(mut w, rec.role_obj, top.0, top.1, states)?
+            }
+            if popup is .Some(p) {
+                let g = p.geometry
+                bwl.proto.xdg_shell.encode_xdg_popup_configure(mut w, rec.role_obj, g.x, g.y, g.width, g.height)?
+            }
+            bwl.proto.xdg_shell.encode_xdg_surface_configure(mut w, rec.xdg_obj, serial)?
+        }
+    }
+    // Refused only without an xdg role, and then there was nothing to configure.
+    let _ = (try c.surfaces.xdg_mark_configure_sent(surface, serial)).ok()
+}
+
+/// Answers a request that asks for another window state: the state stays, but the client waits for a
+/// configure. Before the first commit, the initial configure is the answer.
+priv fn Compositor.reconfigure(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
+    let sent = match c.surfaces.get_view(surface) {
+        .Some(state) => surface_configure_sent(state)
+        .None => false
+    }
+    if sent {
+        c.send_configure(surface, false)
+    }
+}
+
+/// Ends `surface`: its callbacks fire, its buffers are released, and the window it was, or was part of,
+/// reports the change.
+priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    let callbacks: Vec<u32> = []
+    let shown = false
+    let above: Option<SurfaceId> = .None
+    if c.surfaces.get_view(surface) is .Some(state) {
+        callbacks.append_copy(state.frame_callbacks)
+        if state.cached is .Some(change) {
+            callbacks.append_copy(change.frame_callbacks)
+        }
+        callbacks.append_copy(state.pending_frame_callbacks)
+        shown = state.committed_buffer.is_some()
+        above = surface_tree_parent(state)
+    }
+    let released: Vec<BufferRef> = []
+    if c.surfaces.destroy_surface(surface) is .Some(buffer) {
+        released.push(buffer)
+    }
+    released.append_move(c.surfaces.take_orphaned_buffers())
+    c.recs.remove(surface.raw)
+    c.release_buffers(released)
+    for callback in callbacks {
+        c.finish_callback(rec.client, callback, c.now_ms)
+    }
+    c.seat.remove_surface(surface.raw)
+    if rec.announced {
+        out.push(.WindowUnmapped { surface, client: rec.client })
+        c.refocus(rec)
+    }
+    if shown && above is .Some(parent) {
+        c.damage_window(parent, mut out)
+    }
+}
+
+/// Takes the role object from `rec`, so that the client may assign the role anew. [[SurfaceTable]] gives a
+/// surface a role only once, so the `wl_surface` continues as a new, empty surface.
+priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs } {
+    c.retire_surface(rec.surface, mut out)
+    let surface = c.surfaces.create_surface(rec.client.raw, rec.surface_obj)
+    let fresh = SurfaceRec { surface, role_obj: 0, announced: false, damage_seq: 0, ..rec }
+    c.slots.insert(rec.slot, surface.raw)
+    c.put_rec(fresh)
+    fresh
+}
+
+priv fn Compositor.on_subcompositor(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSubcompositorRequest) fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .GetSubsurface { id, surface, parent } => {
+            let rec = c.surface_arg(at.client, surface)?
+            let above = c.surface_arg(at.client, parent)?
+            if !(rec.role is .Unassigned | .Subsurface) {
+                fail fault(at.object, bwl.proto.wayland.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "the surface has another role")
+            }
+            let done = try c.surfaces.assign_subsurface(rec.surface, above.surface)
+            match done {
+                .Ok(_) => ()
+                .Err(.InvalidParent | .CycleDetected) =>
+                    fail fault(at.object, bwl.proto.wayland.WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, "invalid parent")
+                .Err(_) => fail fault(at.object, bwl.proto.wayland.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "the surface already has a role")
+            }
+            c.put_rec(SurfaceRec { role: .Subsurface, role_obj: id, ..rec })
+            c.add_object(at.client, id, bwl.proto.wayland.WL_SUBSURFACE_INTERFACE, at.version, rec.slot)?
+        }
+    }
+}
+
+priv fn Compositor.on_subsurface(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSubsurfaceRequest, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    // A sub-surface may outlive its wl_surface, and then does nothing.
+    let live = c.rec_of_slot(at.tag)
+    if q is .Destroy {
+        if live is .Some(rec) {
+            c.renew_surface(rec, mut out)
+        }
+        c.drop_object(at)
+        return
+    }
+    let .Some(rec) = live else { return }
+    match q {
+        .Destroy => ()
+        .SetPosition { x, y } => c.check(rec, try c.surfaces.subsurface_set_position(rec.surface, x, y))?
+        .PlaceAbove(sibling) => {
+            let other = c.surface_arg(at.client, sibling)?
+            check_sibling(at, try c.surfaces.subsurface_place_above(rec.surface, other.surface))?
+        }
+        .PlaceBelow(sibling) => {
+            let other = c.surface_arg(at.client, sibling)?
+            check_sibling(at, try c.surfaces.subsurface_place_below(rec.surface, other.surface))?
+        }
+        .SetSync => c.set_sync(rec, true, mut out)
+        .SetDesync => c.set_sync(rec, false, mut out)
+    }
+}
+
+priv fn check_sibling(at: Target, done: Result<(), SurfaceError>) fails { Fault } {
+    if done.is_err() {
+        fail fault(at.object, bwl.proto.wayland.WL_SUBSURFACE_ERROR_BAD_SURFACE, "not a sibling or the parent")
+    }
+}
+
+priv fn Compositor.set_sync(mut c: Compositor, rec: SurfaceRec, sync: bool, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs } {
+    let done = try c.surfaces.subsurface_set_sync(rec.surface, sync)
+    if done is .Ok(outcome) {
+        c.after_commit(rec.surface, outcome.clone(), mut out)
+    }
+}
+
+priv fn Compositor.on_wm_base(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgWmBaseRequest) fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .CreatePositioner(id) => {
+            let tag = c.take_tag()
+            let state = XdgPositionerState { width: 0, height: 0, anchor_rect: Rect { x: 0, y: 0, width: 0, height: 0 } }
+            c.positioners.insert(tag, PositionerRec { client: at.client, state })
+            c.add_object(at.client, id, bwl.proto.xdg_shell.XDG_POSITIONER_INTERFACE, at.version, tag)?
+        }
+        .GetXdgSurface { id, surface } => {
+            let rec = c.surface_arg(at.client, surface)?
+            if !(rec.role is .Unassigned | .Toplevel | .Popup) || rec.xdg_obj != 0 {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_ROLE, "the surface has another role")
+            }
+            let done = try c.surfaces.assign_xdg_surface(rec.surface)
+            if done is .Err(e) {
+                let code = if e == .UnconfiguredBuffer {
+                    bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE
+                } else {
+                    bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_ROLE
+                }
+                fail fault(at.object, code, "the surface cannot become an xdg_surface: $e")
+            }
+            c.put_rec(SurfaceRec { wm_base_obj: at.object, xdg_obj: id, ..rec })
+            c.add_object(at.client, id, bwl.proto.xdg_shell.XDG_SURFACE_INTERFACE, at.version, rec.slot)?
+        }
+        .Pong(_) => ()
+    }
+}
+
+priv fn Compositor.on_positioner(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgPositionerRequest) fails { Fault } {
+    let .Some(rec) = c.positioners.lookup(at.tag) else { fail bad_object(at.object) }
+    let state = rec.state
+    match q {
+        .Destroy => {
+            c.positioners.remove(at.tag)
+            c.drop_object(at)
+            return
+        }
+        .SetSize { width, height } => {
+            if width <= 0 || height <= 0 {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid size")
+            }
+            state.width = width
+            state.height = height
+        }
+        .SetAnchorRect { x, y, width, height } => {
+            if width < 0 || height < 0 {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid anchor rectangle")
+            }
+            state.anchor_rect = Rect { x, y, width, height }
+        }
+        .SetAnchor(anchor) => state.anchor = anchor
+        .SetGravity(gravity) => state.gravity = gravity
+        .SetConstraintAdjustment(adjustment) => state.constraint_adjustment = adjustment
+        .SetOffset { x, y } => {
+            state.offset_x = x
+            state.offset_y = y
+        }
+        // Popups are never moved to fit, so nothing depends on the parent's size.
+        .SetReactive | .SetParentSize { .. } | .SetParentConfigure(_) => ()
+    }
+    c.positioners.insert(at.tag, PositionerRec { client: rec.client, state })
+}
+
+/// The rules of the `xdg_positioner` an argument names.
+priv fn Compositor.positioner_arg(c: Compositor, client: ClientId, id: u32) -> XdgPositionerState fails { Fault } {
+    let tag = c.tag_of(client, id, bwl.proto.xdg_shell.XDG_POSITIONER_INTERFACE)?
+    match c.positioners.lookup(tag) {
+        .Some(rec) => rec.state
+        .None => fail bad_object(id)
+    }
+}
+
+priv fn Compositor.on_xdg_surface(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgSurfaceRequest, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    let rec = c.target_rec(at)?
+    match q {
+        .Destroy => {
+            if rec.role_obj != 0 {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, "the role object is still alive")
+            }
+            let fresh = c.renew_surface(rec, mut out)
+            c.put_rec(SurfaceRec { xdg_obj: 0, ..fresh })
+            c.drop_object(at)
+        }
+        .GetToplevel(id) => {
+            check_role_free(at, rec, .Toplevel)?
+            c.check(rec, try c.surfaces.assign_toplevel(rec.surface, c.config.default_window_w, c.config.default_window_h, true))?
+            c.put_rec(SurfaceRec { role: .Toplevel, role_obj: id, ..rec })
+            c.add_object(at.client, id, bwl.proto.xdg_shell.XDG_TOPLEVEL_INTERFACE, at.version, rec.slot)?
+        }
+        .GetPopup { id, parent, positioner } => {
+            check_role_free(at, rec, .Popup)?
+            let rules = c.positioner_arg(at.client, positioner)?
+            let no_parent = bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT
+            let .Some(parent) = parent else { fail fault(rec.wm_base_obj, no_parent, "a popup needs a parent") }
+            let slot = c.tag_of(at.client, parent, bwl.proto.xdg_shell.XDG_SURFACE_INTERFACE)?
+            let .Some(above) = c.rec_of_slot(slot) else { fail bad_object(parent) }
+            let done = try c.surfaces.assign_popup(rec.surface, above.surface, rules)
+            if done is .Err(e) {
+                if e == .InvalidGeometry {
+                    fail fault(rec.wm_base_obj, bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_INVALID_POSITIONER, "incomplete positioner")
+                }
+                fail fault(rec.wm_base_obj, no_parent, "invalid popup parent: $e")
+            }
+            c.put_rec(SurfaceRec { role: .Popup, role_obj: id, ..rec })
+            c.add_object(at.client, id, bwl.proto.xdg_shell.XDG_POPUP_INTERFACE, at.version, rec.slot)?
+        }
+        .SetWindowGeometry { x, y, width, height } => {
+            let done = try c.surfaces.xdg_set_window_geometry(rec.surface, Rect { x, y, width, height })
+            if done is .Err(.InvalidGeometry) {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_SURFACE_ERROR_INVALID_SIZE, "invalid window geometry")
+            }
+            c.check(rec, done)?
+        }
+        .AckConfigure(serial) => {
+            let done = try c.surfaces.xdg_ack_configure(rec.surface, serial)
+            let reset = match c.surfaces.get_view(rec.surface) {
+                .Some(state) => !surface_configure_sent(state)
+                .None => true
+            }
+            // Unmapping forgets the configures sent, and one of them may be acknowledged late.
+            if !(done is .Err(.InvalidAckSerial) && reset) {
+                c.check(rec, done)?
+            }
+        }
+    }
+}
+
+/// Refuses a second role object, or a role other than the one the `wl_surface` once had.
+priv fn check_role_free(at: Target, rec: SurfaceRec, role: SurfaceRole) fails { Fault } {
+    if rec.role_obj != 0 {
+        fail fault(at.object, bwl.proto.xdg_shell.XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "the xdg_surface has a role object")
+    }
+    if rec.role != .Unassigned && rec.role != role {
+        fail fault(rec.wm_base_obj, bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_ROLE, "the surface has another role")
+    }
+}
+
+/// Handles the destruction of an `xdg_toplevel` or `xdg_popup`: the surface is unmapped, and its
+/// `xdg_surface` is as if just created.
+priv fn Compositor.destroy_xdg_role(mut c: Compositor, at: Target, rec: SurfaceRec, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs } {
+    let fresh = c.renew_surface(rec, mut out)
+    // A new surface has no role or buffer that could stand in the way.
+    let _ = (try c.surfaces.assign_xdg_surface(fresh.surface)).ok()
+    c.drop_object(at)
+}
+
+priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgToplevelRequest, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    let rec = c.target_rec(at)?
+    let surface = rec.surface
+    match q {
+        .Destroy => c.destroy_xdg_role(at, rec, mut out)
+        .SetParent(parent) => {
+            let above: Option<SurfaceId> = match parent {
+                .Some(id) => {
+                    let slot = c.tag_of(at.client, id, bwl.proto.xdg_shell.XDG_TOPLEVEL_INTERFACE)?
+                    match c.rec_of_slot(slot) {
+                        .Some(other) => .Some(other.surface)
+                        .None => fail bad_object(id)
+                    }
+                }
+                .None => .None
+            }
+            if (try c.surfaces.toplevel_set_parent(surface, above)).is_err() {
+                fail fault(at.object, bwl.proto.xdg_shell.XDG_TOPLEVEL_ERROR_INVALID_PARENT, "invalid parent")
+            }
+        }
+        .SetTitle(title) => {
+            let changed = match c.surfaces.get_view(surface) {
+                .Some(state) => state.toplevel is .Some(top) && top.title != title
+                .None => false
+            }
+            if changed {
+                c.check(rec, try c.surfaces.toplevel_set_title(surface, title))?
+                out.push(.WindowTitleChanged { surface, title: title.clone() })
+            }
+        }
+        .SetAppId(app_id) => {
+            let changed = match c.surfaces.get_view(surface) {
+                .Some(state) => state.toplevel is .Some(top) && top.app_id != app_id
+                .None => false
+            }
+            if changed {
+                c.check(rec, try c.surfaces.toplevel_set_app_id(surface, app_id))?
+                out.push(.WindowAppIdChanged { surface, app_id: app_id.clone() })
+            }
+        }
+        .SetMaxSize { width, height } => c.check(rec, try c.surfaces.toplevel_set_max_size(surface, width, height))?
+        .SetMinSize { width, height } => c.check(rec, try c.surfaces.toplevel_set_min_size(surface, width, height))?
+        .SetMaximized | .UnsetMaximized | .SetFullscreen(_) | .UnsetFullscreen => c.reconfigure(surface)
+        .ShowWindowMenu { .. } | .Move { .. } | .Resize { .. } | .SetMinimized => ()
+    }
+}
+
+priv fn Compositor.on_popup(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgPopupRequest, mut out: Vec<CompositorEvent>)
+    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    let rec = c.target_rec(at)?
+    match q {
+        .Destroy => c.destroy_xdg_role(at, rec, mut out)
+        // Popups are never dismissed from this side, so a grab changes nothing.
+        .Grab { .. } => ()
+        .Reposition { positioner, token } => {
+            let rules = c.positioner_arg(at.client, positioner)?
+            if rules.width <= 0 || rules.height <= 0 || rules.anchor_rect.width <= 0 || rules.anchor_rect.height <= 0 {
+                fail fault(rec.wm_base_obj, bwl.proto.xdg_shell.XDG_WM_BASE_ERROR_INVALID_POSITIONER, "incomplete positioner")
+            }
+            move_popup(mut c.surfaces, rec.surface, compute_popup_rect(rules))
+            c.emit(at.client) { mut w => try bwl.proto.xdg_shell.encode_xdg_popup_repositioned(mut w, at.object, token) }
+            c.reconfigure(rec.surface)
+            c.damage_window(rec.surface, mut out)
+        }
+    }
+}
+
+/// Puts a popup at `geometry`. [[SurfaceTable]] has no operation for it, hence the reach into its state.
+priv fn move_popup(mut t: SurfaceTable, surface: SurfaceId, geometry: Rect) {
+    if surface_find(t, surface) is .Some(i) {
+        if t.surfaces[i].popup is .Some(popup) {
+            t.surfaces[i].popup = .Some(XdgPopupState { geometry, ..popup })
+        }
+    }
+}
+
+priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSeatRequest) needs { SocketIo, ScmSys } fails { Fault } {
+    let actions: Vec<SeatAction> = []
+    match q {
+        .GetPointer(id) => {
+            c.add_object(at.client, id, bwl.proto.wayland.WL_POINTER_INTERFACE, at.version, 0)?
+            c.seat.register_pointer(at.client.raw, id, mut actions)
+        }
+        .GetKeyboard(id) => {
+            c.add_object(at.client, id, bwl.proto.wayland.WL_KEYBOARD_INTERFACE, at.version, 0)?
+            c.send_keymap(at, id)?
+            c.seat.register_keyboard(at.client.raw, id, mut actions)
+        }
+        // The seat has no touch capability; the object is inert.
+        .GetTouch(id) => c.add_object(at.client, id, bwl.proto.wayland.WL_TOUCH_INTERFACE, at.version, 0)?
+        .Release => c.drop_object(at)
+    }
+    c.send_actions(actions)
+}
+
+/// Sends a new keyboard its keymap, in a sealed file of its own, and its repeat rate.
+priv fn Compositor.send_keymap(mut c: Compositor, at: Target, keyboard: u32) needs { SocketIo, ScmSys } fails { Fault } {
+    let text = std.bytes.of_str(MINIMAL_XKB_KEYMAP)
+    text.push(0)
+    let made = try memfd_from_bytes(c"bwl-keymap", text, true)
+    let fd = match move made {
+        .Ok(memfd) => std.os.into_raw(move memfd)
+        .Err(_) => fail fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY, "no keymap")
+    }
+    let size = text.len().to_u32()
+    c.emit(at.client) { mut w =>
+        try {
+            let format = bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+            bwl.proto.wayland.encode_wl_keyboard_keymap(mut w, keyboard, format, fd, size)?
+            if at.version >= 4 {
+                bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, keyboard, KEY_REPEAT_RATE, KEY_REPEAT_DELAY_MS)?
+            }
+        }
+    }
+}
+
+priv fn Compositor.on_pointer(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlPointerRequest) fails { Fault } {
+    match q {
+        .SetCursor { surface, .. } => {
+            let .Some(id) = surface else { return }
+            let rec = c.surface_arg(at.client, id)?
+            let free = rec.role is .Unassigned | .Cursor
+            if !free || (try c.surfaces.assign_cursor(rec.surface)).is_err() {
+                fail fault(at.object, bwl.proto.wayland.WL_POINTER_ERROR_ROLE, "the surface has another role")
+            }
+            c.put_rec(SurfaceRec { role: .Cursor, ..rec })
+        }
+        .Release => {
+            c.seat.unregister_pointer(at.client.raw, at.object)
+            c.drop_object(at)
+        }
+    }
+}
+
+priv fn Compositor.on_text_input_manager(mut c: Compositor, at: Target, q: bwl.proto.text_input_v3.ZwpTextInputManagerV3Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .GetTextInput { id, .. } => {
+            c.add_object(at.client, id, bwl.proto.text_input_v3.ZWP_TEXT_INPUT_V3_INTERFACE, at.version, 0)?
+            let actions: Vec<SeatAction> = []
+            c.seat.register_text_input(at.client.raw, id, mut actions)
+            c.send_actions(actions)
+        }
+    }
+}
+
+priv fn Compositor.on_text_input(mut c: Compositor, at: Target, q: bwl.proto.text_input_v3.ZwpTextInputV3Request) fails { Fault } {
+    match q {
+        .Destroy => {
+            c.seat.unregister_text_input(at.client.raw, at.object)
+            c.drop_object(at)
+        }
+        .Enable => c.seat.text_input_enable(at.client.raw, at.object)
+        .Disable => c.seat.text_input_disable(at.client.raw, at.object)
+        .Commit => c.seat.text_input_commit(at.client.raw, at.object)
+        // Hints for an input method, which there is none of.
+        .SetSurroundingText { .. } | .SetTextChangeCause(_) | .SetContentType { .. } | .SetCursorRectangle { .. } => ()
+        .SetAvailableActions(_) | .ShowInputPanel | .HideInputPanel => fail bad_method(at)
+    }
+}
+
+priv fn Compositor.on_data_manager(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlDataDeviceManagerRequest)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .CreateDataSource(id) => {
+            let tag = c.take_tag()
+            c.sources.insert(tag, SourceRec { client: at.client, mime_types: [] })
+            c.add_object(at.client, id, bwl.proto.wayland.WL_DATA_SOURCE_INTERFACE, at.version, tag)?
+        }
+        .GetDataDevice { id, .. } => {
+            c.add_object(at.client, id, bwl.proto.wayland.WL_DATA_DEVICE_INTERFACE, at.version, 0)?
+            let actions: Vec<SeatAction> = []
+            c.seat.register_data_device(at.client.raw, id, mut actions)
+            c.send_actions(actions)
+        }
+        .Release => fail bad_method(at)
+    }
+}
+
+priv fn Compositor.on_data_source(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlDataSourceRequest) needs { SocketIo } {
+    match q {
+        .Offer(mime_type) => {
+            if c.sources.remove(at.tag) is .Some(found) {
+                let source = found
+                source.mime_types.push(mime_type.clone())
+                c.sources.insert(at.tag, move source)
+            }
+        }
+        .Destroy => {
+            c.sources.remove(at.tag)
+            c.drop_object(at)
+            if c.is_selection(at.client, at.object) {
+                c.selection_gen += 1
+            }
+            let actions: Vec<SeatAction> = []
+            c.seat.remove_data_source(at.client.raw, at.object, mut actions)
+            c.send_actions(actions)
+        }
+        // Only drag and drop has actions.
+        .SetActions(_) => ()
+    }
+}
+
+priv fn Compositor.is_selection(c: Compositor, client: ClientId, source_obj: u32) -> bool {
+    match c.seat.client_selection() {
+        .Some(source) => source.client_id == client.raw && source.source_obj == source_obj
+        .None => false
+    }
+}
+
+priv fn Compositor.on_data_device(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlDataDeviceRequest) needs { SocketIo } fails { Fault } {
+    let actions: Vec<SeatAction> = []
+    match q {
+        .SetSelection { source, .. } => {
+            let mimes: Option<Vec<str>> = match source {
+                .Some(id) => {
+                    let tag = c.tag_of(at.client, id, bwl.proto.wayland.WL_DATA_SOURCE_INTERFACE)?
+                    match c.sources.get_view(tag) {
+                        .Some(rec) => .Some(rec.mime_types.clone())
+                        .None => fail bad_object(id)
+                    }
+                }
+                .None => .None
+            }
+            c.selection_gen += 1
+            if source is .Some(id) {
+                c.seat.set_client_selection(at.client.raw, id, mimes ?? [], mut actions)
+            } else {
+                c.seat.set_compositor_contents(Map.new(), mut actions)
+            }
+        }
+        // There is no drag and drop: the source learns at once that nothing will take it.
+        .StartDrag { source, .. } => {
+            if source is .Some(id) {
+                c.tag_of(at.client, id, bwl.proto.wayland.WL_DATA_SOURCE_INTERFACE)?
+                c.emit(at.client) { mut w => try bwl.proto.wayland.encode_wl_data_source_cancelled(mut w, id) }
+            }
+        }
+        .Release => {
+            c.seat.unregister_data_device(at.client.raw, at.object)
+            c.drop_object(at)
+        }
+    }
+    c.send_actions(actions)
+}
+
+priv fn Compositor.on_data_offer(mut c: Compositor, mut poller: std.sys.Poller, at: Target, q: bwl.proto.wayland.WlDataOfferRequest)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    match q {
+        .Receive { mime_type, fd } => c.paste(mut poller, at, mime_type, fd)
+        .Destroy => c.drop_object(at)
+        .Accept { .. } | .Finish | .SetActions { .. } => ()
+    }
+}
+
+/// Handles `wl_data_offer.receive`: gives `fd`, which it owns, the selection's bytes, or passes it to the
+/// client that has them. An offer that is no longer the selection yields nothing.
+priv fn Compositor.paste(mut c: Compositor, mut poller: std.sys.Poller, at: Target, mime: str, fd: i32)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    if at.tag != c.selection_gen {
+        SocketIo.close_fd(fd)
+        return
+    }
+    if c.seat.client_selection() is .Some(source) {
+        if source.mime_types.contains(mime) {
+            c.emit(ClientId { raw: source.client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_data_source_send(mut w, source.source_obj, mime, fd)
+            }
+        } else {
+            SocketIo.close_fd(fd)
+        }
+        return
+    }
+    let data: Vec<u8> = []
+    if c.seat.get_compositor_clipboard(mime) is .Some(bytes) {
+        data.append_copy(bytes)
+    }
+    let running = c.transfers.count({ t => t.client == at.client })
+    if data.is_empty() || running >= MAX_CLIENT_TRANSFERS {
+        SocketIo.close_fd(fd)
+        return
+    }
+    let id = c.next_transfer
+    c.next_transfer += 1
+    let token = std.sys.Token { raw: TRANSFER_TOKEN_BASE + id }
+    match (try std.sys.Poll.register(mut poller, fd, token, std.sys.Interest.of(.Writable))) {
+        .Ok(_) => c.transfers.push(Transfer { id, client: at.client, fd, data: move data, sent: 0 })
+        .Err(e) => {
+            // A regular file cannot be polled, and does not need to be.
+            if e.kind is .Denied {
+                write_fd(fd, data)
+            }
+            SocketIo.close_fd(fd)
+        }
+    }
+}
+
+/// Continues the transfer `event` belongs to. Returns whether the event was a transfer's.
+priv fn Compositor.advance_transfer(mut c: Compositor, mut poller: std.sys.Poller, event: std.sys.PollEvent) -> bool
+    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    let raw = event.token.raw
+    if raw < TRANSFER_TOKEN_BASE || raw - TRANSFER_TOKEN_BASE >= c.next_transfer { return false }
+    let id = raw - TRANSFER_TOKEN_BASE
+    let .Some(at) = c.transfers.find_index({ t => t.id == id }) else { return true }
+    let from = c.transfers[at].sent
+    let to = std.num.min(from + TRANSFER_CHUNK, c.transfers[at].data.len())
+    // An error or a hangup means that nobody reads any more.
+    let alive = event.writable && !event.error && !event.hangup && write_fd(c.transfers[at].fd, c.transfers[at].data.view_of()[from..to])
+    if alive && to < c.transfers[at].data.len() {
+        c.transfers[at].sent = to
+        return true
+    }
+    if c.transfers.try_remove(at) is .Some(done) {
+        end_transfer(mut poller, done.fd)
+    }
+    true
+}
+
+/// Writes `bytes` to a descriptor the caller keeps, and says whether that worked.
+priv fn write_fd(raw: i32, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Fs.write_all(fd, bytes)).is_ok()
+}
+
+priv fn end_transfer(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Poll, SocketIo } {
+    // Closing ends the registration too.
+    std.sys.Poll.deregister(mut poller, fd) ?? ()
+    SocketIo.close_fd(fd)
+}
+
+/// The client and `wl_surface` input for `surface` goes to. A surface without content takes none.
+priv fn Compositor.input_target(c: Compositor, surface: SurfaceId) -> (u64, u32) fails { CompositorError } {
+    let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
+    if state.committed_buffer is .None { fail .NoCommittedBuffer { surface } }
+    (state.client_id, state.wl_surface_obj)
+}
+
+/// Queues the events the seat decided on, in order.
+priv fn Compositor.send_actions(mut c: Compositor, actions: Vec<SeatAction>) needs { SocketIo } {
+    for action in actions {
+        match action {
+            .KeyboardLeave { client_id, keyboard_obj, serial, surface_obj } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_keyboard_leave(mut w, keyboard_obj, serial, surface_obj)
+            }
+            .KeyboardEnter { client_id, keyboard_obj, serial, surface_obj, keys } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try {
+                    let held: Vec<u8> = []
+                    for key in keys { held.push_u32_le(key) }
+                    bwl.proto.wayland.encode_wl_keyboard_enter(mut w, keyboard_obj, serial, surface_obj, held)?
+                }
+            }
+            .KeyboardKey { client_id, keyboard_obj, serial, time_ms, key, state } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_keyboard_key(mut w, keyboard_obj, serial, time_ms, key, state)
+            }
+            .KeyboardModifiers { client_id, keyboard_obj, serial, mods } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_keyboard_modifiers(mut w, keyboard_obj, serial, mods.depressed, mods.latched, mods.locked, mods.group)
+            }
+            .PointerLeave { client_id, pointer_obj, serial, surface_obj } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_pointer_leave(mut w, pointer_obj, serial, surface_obj)
+            }
+            .PointerEnter { client_id, pointer_obj, serial, surface_obj, sx, sy } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_pointer_enter(mut w, pointer_obj, serial, surface_obj, sx, sy)
+            }
+            .PointerMotion { client_id, pointer_obj, time_ms, sx, sy } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_pointer_motion(mut w, pointer_obj, time_ms, sx, sy)
+            }
+            .PointerButton { client_id, pointer_obj, serial, time_ms, button, state } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_pointer_button(mut w, pointer_obj, serial, time_ms, button, state)
+            }
+            .PointerAxis { client_id, pointer_obj, time_ms, axis, value } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_pointer_axis(mut w, pointer_obj, time_ms, axis, value)
+            }
+            .PointerFrame { client_id, pointer_obj } => {
+                if c.object_version(ClientId { raw: client_id }, pointer_obj) >= 5 {
+                    c.emit(ClientId { raw: client_id }) { mut w => try bwl.proto.wayland.encode_wl_pointer_frame(mut w, pointer_obj) }
+                }
+            }
+            .TextInputEnter { client_id, text_input_obj, surface_obj } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.text_input_v3.encode_zwp_text_input_v3_enter(mut w, text_input_obj, surface_obj)
+            }
+            .TextInputLeave { client_id, text_input_obj, surface_obj } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.text_input_v3.encode_zwp_text_input_v3_leave(mut w, text_input_obj, surface_obj)
+            }
+            .TextInputCommit { client_id, text_input_obj, text, serial } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try {
+                    bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit_string(mut w, text_input_obj, .Some(text.clone()))?
+                    bwl.proto.text_input_v3.encode_zwp_text_input_v3_done(mut w, text_input_obj, serial)?
+                }
+            }
+            .ClipboardOffer { client_id, data_device_obj, mime_types } =>
+                c.send_offer(ClientId { raw: client_id }, data_device_obj, mime_types)
+            .ClipboardSourceCancelled { client_id, source_obj } => c.emit(ClientId { raw: client_id }) { mut w =>
+                try bwl.proto.wayland.encode_wl_data_source_cancelled(mut w, source_obj)
+            }
+        }
+    }
+}
+
+/// The version of a client's object, or `0` without one.
+priv fn Compositor.object_version(c: Compositor, client: ClientId, id: u32) -> u32 {
+    let .Some(conn) = c.server.client_view(client) else { return 0 }
+    match conn.objects.get_view(id) {
+        .Some(entry) => entry.version
+        .None => 0
+    }
+}
+
+/// Announces the selection to a data device: a new offer of `mimes`, or none at all.
+priv fn Compositor.send_offer(mut c: Compositor, client: ClientId, device: u32, mimes: Vec<str>) needs { SocketIo } {
+    let offer: Option<u32> = .None
+    if !mimes.is_empty() {
+        let entry = ObjectEntry {
+            interface: bwl.proto.wayland.WL_DATA_OFFER_INTERFACE, version: c.object_version(client, device), tag: c.selection_gen,
+        }
+        // Without an ID for the offer, or without the client, the selection stays unannounced.
+        let made = try c.server.alloc_object(client, move entry)
+        let .Ok(id) = made else { return }
+        offer = .Some(id)
+        c.emit(client) { mut w => try bwl.proto.wayland.encode_wl_data_device_data_offer(mut w, device, id) }
+        for mime in mimes {
+            // One at a time: a type that cannot be sent back does not cost the others.
+            c.emit(client) { mut w => try bwl.proto.wayland.encode_wl_data_offer_offer(mut w, id, mime) }
+        }
+    }
+    c.emit(client) { mut w => try bwl.proto.wayland.encode_wl_data_device_selection(mut w, device, offer) }
+}
+
+/// Releases everything a disconnected client had.
+priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    let owned = [rec for rec in c.recs.values_view() if rec.client == client]
+    // All windows first, so that taking one apart reports no damage.
+    for rec in owned {
+        if rec.announced {
+            out.push(.WindowUnmapped { surface: rec.surface, client })
+            c.put_rec(SurfaceRec { announced: false, ..rec })
+        }
+    }
+    for rec in owned {
+        c.retire_surface(rec.surface, mut out)
+        c.slots.remove(rec.slot)
+    }
+    let buffers: Vec<u64> = []
+    c.buffers.for_each { raw, rec => if rec.client == client { buffers.push(raw) } }
+    for raw in buffers {
+        c.free_buffer(raw)
+    }
+    c.zombies.retain({ raw => !buffers.contains(raw) })
+    let pools: Vec<u64> = []
+    c.pools.for_each { raw, owner => if owner == client { pools.push(raw) } }
+    for raw in pools {
+        c.pools.remove(raw)
+        let _ = (try c.shm.destroy_pool(PoolId { raw })).ok()
+    }
+    c.positioners.retain { _, rec => rec.client != client }
+    c.sources.retain { _, rec => rec.client != client }
+    c.outputs.retain({ o => o.client != client })
+    for t in c.transfers {
+        if t.client == client { end_transfer(mut poller, t.fd) }
+    }
+    c.transfers.retain({ t => t.client != client })
+    if c.seat.remove_client(client.raw) {
+        c.selection_gen += 1
+        let actions: Vec<SeatAction> = []
+        c.seat.publish_selection(mut actions)
+        c.send_actions(actions)
+    }
+    out.push(.ClientDisconnected(client))
+}
