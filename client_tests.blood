@@ -249,7 +249,7 @@ priv fn host_frame(p: TestPeer, view: HostView) -> HostFrame fails { WireError, 
 @timeout(ms: 60000)
 test "client: a window on a live compositor shows exact pixels, gets exact input, and leaves nothing open" {
     provide {
-        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemStdio, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, std.tasks.PoolTasks
     } {
         let dir = std.r#test.TempDir.with_prefix("bwl-w")?
@@ -324,7 +324,14 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
                     ClientEvent.PointerScroll { time_ms: 24, dx: Fixed.from_int(-3), dy: Fixed.from_int(15) },
                 ]
 
-                // Replaced frames go, on both sides: only the shown buffer is left.
+                // A paced stream reuses the same ring and presents every new pixel.
+                for seed in 2u32..12 {
+                    let picture = colourful(320, 200, seed)
+                    t.window.present_rgba(picture)?
+                    let _ = exchange(mut c, mut host, mut seen, mut t)?
+                    assert c.capture_window(id, true)?.canvas == picture
+                }
+                // Repeated resizes leave only the current ring on both sides.
                 let objects = t.window.objects.len()
                 let second = colourful(200, 100, 99)
                 for _ in 0..20 {
@@ -335,7 +342,17 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
                 }
                 assert c.capture_window(id, true)?.canvas == second
                 assert t.window.objects.len() == objects && t.window.next_id < 30
-                assert c.buffers.len() == 1 && c.pools.is_empty()
+                assert c.buffers.len() == 3 && c.pools.is_empty()
+
+                let frame = PixelCanvas.new_solid(1920, 1080, 30, 90, 150, 255)
+                let times: Vec<u64> = []
+                for _ in 0..120 {
+                    let start = std.perf.now_ns()
+                    t.window.present_rgba(frame)?
+                    times.push(std.perf.now_ns() - start)
+                    let _ = exchange(mut c, mut host, mut seen, mut t)?
+                }
+                report_latency("present_rgba 1920x1080", times)
                 id
             }
             seen.clear()
@@ -459,17 +476,19 @@ test "client: frames on an old compositor reuse their IDs, survive a full socket
         let out: Vec<ClientEvent> = []
         let next_id: u32 = 0
         for round in 0u32..30 {
-            let destroyed = peer_count(p, last.buffer, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY)
+            let released = last.buffer
             peer_send(p) { mut w =>
                 try {
-                    bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.pool)?
+                    if round == 0 {
+                        bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.pool)?
+                    }
                     bwl.proto.wayland.encode_wl_callback_done(mut w, last.callback, round)?
                     bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.callback)?
                     bwl.proto.wayland.encode_wl_buffer_release(mut w, last.buffer)?
                 }
             }?
             let got: Vec<ClientEvent> = []
-            while peer_count(p, last.buffer, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY) == destroyed {
+            while got.is_empty() {
                 let _ = std.sys.Poll.wait(mut shared, mut ready, .Some(1_000_000_000))?
                 for event in ready {
                     if event.token == t.window.poll_token() {
@@ -489,11 +508,15 @@ test "client: frames on an old compositor reuse their IDs, survive a full socket
                 }
             }
             assert got == [ClientEvent.FrameDone { time_ms: round }]
-            peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.buffer) }?
-            assert drain_window(mut t)?.is_empty()
-            t.window.present_rgba(PixelCanvas.new_solid(3, 3, 9, 9, 9, 9))?
+            t.window.present_rgba(PixelCanvas.new_solid(2, 1, round.to_u8(), 9, 9, 9))?
             assert peer_read(mut p)?
             last = host_frame(p, view)?
+            assert last.buffer == released
+            assert peer_count(p, released, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY) == 0
+            assert peer_count(p, view.shm, bwl.proto.wayland.WL_SHM_REQ_CREATE_POOL) == 1
+            assert p.fds.len() == 1
+            scm_pread_exact(p.fds[0], mut bytes, 0)?
+            assert bytes == [9, 9, round.to_u8(), 255, 9, 9, round.to_u8(), 255]
             if round == 0 { next_id = t.window.next_id }
             assert t.window.next_id == next_id
         }
@@ -530,11 +553,51 @@ test "client: frames on an old compositor reuse their IDs, survive a full socket
             t.window.step(mut t.poller, .Some(10_000_000), mut out)?
         }
         assert !t.window.buf.has_pending_tx()
-        assert peer_count(p, view.shm, bwl.proto.wayland.WL_SHM_REQ_CREATE_POOL) == 531
+        assert peer_count(p, view.shm, bwl.proto.wayland.WL_SHM_REQ_CREATE_POOL) == 499
     }
 }
 
 @timeout(ms: 60000)
+test "client: four outstanding frames keep distinct pixels and retire on resize and release" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        bwl.ScmSys, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-ring")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let globals = [("wl_compositor", 4u32), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 4)]
+        let (p, view, t) = host_window(dir, globals, c"bwl-ring-keymap")?
+        defer peer_close(mut p)
+        defer close_window(move t)
+        let ids: Vec<u32> = []
+        for red in 1u8..5 {
+            t.window.present_rgba(PixelCanvas.new_solid(1, 1, red, 7, 11, 255))?
+            assert peer_read(mut p)?
+            let frame = host_frame(p, view)?
+            assert !ids.contains(frame.buffer)
+            ids.push(frame.buffer)
+        }
+        assert p.fds.len() == 2
+        for i in 0u64..4 {
+            let pixel: [u8; 4] = [0; 4]
+            scm_pread_exact(p.fds[i / 3], mut pixel, (i % 3) * 4)?
+            assert pixel == [11, 7, i.to_u8() + 1, 255]
+        }
+        t.window.present_rgba(PixelCanvas.new_solid(2, 1, 5, 7, 11, 255))?
+        assert peer_read(mut p)?
+        assert p.fds.len() == 3
+        for id in ids {
+            assert peer_count(p, id, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY) == 0
+            peer_send(p) { mut m => try bwl.proto.wayland.encode_wl_buffer_release(mut m, id) }?
+        }
+        let _ = drain_window(mut t)?
+        assert peer_read(mut p)?
+        for id in ids {
+            assert peer_count(p, id, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY) == 1
+        }
+    }
+}
+
 test "client: configures and close requests are reported, and an ended connection says why, once" {
     provide {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
@@ -663,7 +726,9 @@ test "to_xrgb swaps red and blue of every pixel and drops its alpha, at every wi
             rgba.push_bytes(from)
             expected.push_bytes(to)
         }
-        assert to_xrgb(rgba) == expected
+        let out: Vec<u8> = []
+        to_xrgb_into(rgba, mut out)
+        assert out == expected
     }
 }
 
@@ -671,9 +736,10 @@ test "latency of converting a 1920x1080 frame to XRGB" {
     provide { std.sys.SystemStdio } {
         let frame = PixelCanvas.new_solid(1920, 1080, 1, 2, 3, 255)
         let times: Vec<u64> = []
+        let out: Vec<u8> = []
         for _ in 0u64..20 {
             let start = std.perf.now_ns()
-            let out = to_xrgb(frame.rgba)
+            to_xrgb_into(frame.rgba, mut out)
             times.push(std.perf.now_ns() - start)
             assert four(out, 4_000_000) == [3, 2, 1, 255]
         }

@@ -71,3 +71,20 @@ test "scm_pipe_nonblock carries bytes one way, does not wait, and ends with its 
         assert std.bytes.eq(got.view_of(), [7, 8])
     }
 }
+
+test "allocated memfd shares offset writes through a duplicate without changing other bytes" {
+    provide { std.os.Libc, bwl.ScmSys } {
+        let file = memfd_alloc_bytes(c"bwl-offset", 16)?
+        defer std.os.close_quiet(move file)
+        let fd = file.borrow().raw_fd()
+        {
+            let copy = scm_dup_cloexec(fd)?
+            defer std.os.close_quiet(move copy)
+            scm_pwrite_exact(copy.borrow().raw_fd(), [1, 2, 3], 8)?
+        }
+        let bytes: [u8; 5] = [9; 5]
+        scm_pread_exact(fd, mut bytes, 7)?
+        assert bytes == [0, 1, 2, 3, 0]
+        assert (try scm_pwrite_exact(-1, [1], 0)).is_err()
+    }
+}

@@ -14,7 +14,13 @@ pub shareable extern service ScmSys {
     @target(os: "linux")
     priv fn memfd_create(name: std.ffi.CStr, data: [u8], seal_ro: i32) -> i32 fails { std.os.Errno } = "bwl_scm_memfd_create"
     @target(os: "linux")
+    priv fn memfd_alloc(name: std.ffi.CStr, size: i64) -> i32 fails { std.os.Errno } = "bwl_scm_memfd_alloc"
+    @target(os: "linux")
     priv fn pread_exact(fd: i32, mut buf: [u8], offset: i64) -> i32 fails { std.os.Errno } = "bwl_scm_pread_exact"
+    @target(os: "linux")
+    priv fn pwrite_exact(fd: i32, buf: [u8], offset: i64) -> i32 fails { std.os.Errno } = "bwl_scm_pwrite_exact"
+    @target(os: "linux")
+    priv fn dup_cloexec(fd: i32) -> i32 fails { std.os.Errno } = "bwl_scm_dup_cloexec"
     @target(os: "linux")
     priv fn pipe_nonblock(mut read_fd: i32, mut write_fd: i32) -> i32 fails { std.os.Errno } = "bwl_scm_pipe_nonblock"
 }
@@ -57,6 +63,15 @@ pub fn memfd_from_bytes(name: std.ffi.CStr, data: [u8], seal_ro: bool) -> std.os
     std.os.from_raw(raw)
 }
 
+/// Creates a `CLOEXEC` anonymous `memfd` of `size` bytes (via `ftruncate`), for reusable `wl_shm` pools.
+pub fn memfd_alloc_bytes(name: std.ffi.CStr, size: u64) -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw: i32 = ScmSys.memfd_alloc(name, size.to_i64())?
+    std.os.from_raw(raw)
+}
+
 /// Reads exactly `buf.len()` bytes from `fd` at `offset` via `pread(2)`, never raising `SIGBUS`
 /// when a client concurrently truncates a `wl_shm` backing file (returns `EIO` instead).
 pub fn scm_pread_exact(fd: i32, mut buf: [u8], offset: u64) needs { ScmSys } fails { std.os.Errno } {
@@ -64,6 +79,24 @@ pub fn scm_pread_exact(fd: i32, mut buf: [u8], offset: u64) needs { ScmSys } fai
         fail std.os.Errno { code: std.os.ENOSYS }
     }
     let _ = ScmSys.pread_exact(fd, mut buf, offset.to_i64())?
+}
+
+/// Writes all of `buf` into `fd` at `offset` via `pwrite(2)`, retrying on `EINTR` and short writes.
+pub fn scm_pwrite_exact(fd: i32, buf: [u8], offset: u64) needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let _ = ScmSys.pwrite_exact(fd, buf, offset.to_i64())?
+}
+
+/// Duplicates `fd` with `FD_CLOEXEC` (`fcntl(fd, F_DUPFD_CLOEXEC, 0)`), for passing a `memfd` to a
+/// Wayland compositor while keeping our own descriptor open for subsequent `pwrite` updates.
+pub fn scm_dup_cloexec(fd: i32) -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw: i32 = ScmSys.dup_cloexec(fd)?
+    std.os.from_raw(raw)
 }
 
 /// Creates a `CLOEXEC | NONBLOCK` OS pipe pair `(read_fd, write_fd)` for Wayland clipboard transfers.

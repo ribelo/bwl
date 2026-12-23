@@ -25,6 +25,7 @@ enum {
     BWL_MSG_CMSG_CLOEXEC = 0x40000000,
     BWL_MFD_CLOEXEC = 1,
     BWL_MFD_ALLOW_SEALING = 2,
+    BWL_F_DUPFD_CLOEXEC = 1030,
     BWL_F_ADD_SEALS = 1033,
     BWL_F_SEAL_SEAL = 1,
     BWL_F_SEAL_SHRINK = 2,
@@ -72,6 +73,8 @@ extern ssize_t recvmsg(int fd, struct bwl_msghdr *msg, int flags);
 extern int memfd_create(const char *name, unsigned int flags);
 extern int fcntl(int fd, int cmd, ...);
 extern ssize_t write(int fd, const void *buf, size_t count);
+extern int ftruncate(int fd, int64_t length);
+extern ssize_t pwrite(int fd, const void *buf, size_t count, int64_t offset);
 extern ssize_t pread(int fd, void *buf, size_t count, int64_t offset);
 extern int pipe2(int pipefd[2], int flags);
 extern int64_t lseek(int fd, int64_t offset, int whence);
@@ -294,6 +297,58 @@ int32_t bwl_scm_memfd_create(const char *name, const uint8_t *data, size_t data_
     }
 
     return (int32_t)fd;
+}
+
+int32_t bwl_scm_dup_cloexec(int32_t fd) {
+    return fcntl(fd, BWL_F_DUPFD_CLOEXEC, 0);
+}
+
+int32_t bwl_scm_memfd_alloc(const char *name, int64_t size) {
+    if (name == nullptr || size <= 0) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    int fd = memfd_create(name, BWL_MFD_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, size) < 0) {
+        int saved = *__errno_location();
+        close(fd);
+        *__errno_location() = saved;
+        return -1;
+    }
+    return fd;
+}
+
+int32_t bwl_scm_pwrite_exact(int32_t fd, const uint8_t *buf, size_t len, int64_t offset) {
+    if (offset < 0 || len > (size_t)(__INT64_MAX__ - offset)) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (buf == nullptr) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n;
+        do {
+            n = pwrite(fd, buf + done, len - done, offset + (int64_t)done);
+        } while (n < 0 && *__errno_location() == BWL_EINTR);
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            *__errno_location() = BWL_EIO;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
 }
 
 int32_t bwl_scm_pread_exact(int32_t fd, uint8_t *buf, size_t len, int64_t offset) {

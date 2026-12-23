@@ -104,11 +104,30 @@ priv struct ScrollDelta {
     dy: Fixed
 }
 
+priv const RING_SLOTS: i32 = 3
+
+@derive(Copy)
+priv struct ShmSlot {
+    obj: u32
+    offset: i32
+    busy: bool = false
+}
+
+priv linear struct ShmRing {
+    width: u32 = 0
+    height: u32 = 0
+    memfd: Option<std.os.Fd>
+    slots: Vec<ShmSlot>
+}
+
 /// An open toplevel window on some compositor.
 pub linear struct WaylandWindow {
     priv sock: std.os.Fd
     priv token: std.sys.Token
     priv buf: ConnBuf
+    priv ring: ShmRing
+    priv frame_writer: WireWriter
+    priv xrgb_scratch: Vec<u8>
     priv rx_scratch: Vec<u8>
     priv ready_scratch: Vec<std.sys.PollEvent>
     /// Events the handshake received, for the first step to report.
@@ -227,32 +246,120 @@ pub fn WaylandWindow.present_rgba(mut w: WaylandWindow, canvas: PixelCanvas) nee
     w.check_open()?
     let size = frame_bytes(canvas)?
     let (width, height) = (canvas.width.to_i32(), canvas.height.to_i32())
-    let memfd = memfd_from_bytes(c"bwl-client-frame", to_xrgb(canvas.rgba), false) catch {
+    if w.ring.width != canvas.width || w.ring.height != canvas.height {
+        w.resize_ring(canvas.width, canvas.height, size)?
+    }
+    to_xrgb_into(canvas.rgba, mut w.xrgb_scratch)
+    let buffer = w.write_frame(width, height, size)?
+    let callback = w.new_object(.FrameCallback)
+    let (surface, version) = (w.surface_obj, w.compositor_version)
+    w.frame_writer.clear()
+    try {
+        bwl.proto.wayland.encode_wl_surface_attach(mut w.frame_writer, surface, .Some(buffer), 0, 0)?
+        if version >= DAMAGE_BUFFER_SINCE {
+            bwl.proto.wayland.encode_wl_surface_damage_buffer(mut w.frame_writer, surface, 0, 0, width, height)?
+        } else {
+            bwl.proto.wayland.encode_wl_surface_damage(mut w.frame_writer, surface, 0, 0, width, height)?
+        }
+        bwl.proto.wayland.encode_wl_surface_frame(mut w.frame_writer, surface, callback)?
+        bwl.proto.wayland.encode_wl_surface_commit(mut w.frame_writer, surface)?
+    } catch { e => fail .Protocol { detail: "a frame request cannot be encoded: $e" } }
+    // These four requests carry no descriptors. Send from reusable storage unless earlier
+    // bytes are queued. Only a short write or backpressure needs an owned transmit buffer.
+    if !w.buf.has_pending_tx() {
+        let bytes = w.frame_writer.bytes.view_of()
+        let sent = scm_send_raw(w.raw_sock(), bytes, []) ?? 0
+        if sent == bytes.len() { return }
+        w.buf.queue_tx(bytes[sent..].to_vec(), [])
+    } else {
+        w.buf.queue_writer(mut w.frame_writer)
+    }
+    let _ = w.flush()
+}
+
+priv fn WaylandWindow.destroy_buffer(mut w: WaylandWindow, id: u32) needs { std.sys.Net } fails { ClientError } {
+    w.queue() { mut m => try bwl.proto.wayland.encode_wl_buffer_destroy(mut m, id) }?
+    w.retire(id)
+}
+
+priv fn close_ring_file(move file: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move file {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+/// Forget busy objects here. Their releases still find them in the window's object table.
+priv fn WaylandWindow.resize_ring(mut w: WaylandWindow, width: u32, height: u32, size: i32)
+    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    for i in 0..w.ring.slots.len() {
+        let slot = w.ring.slots[i]
+        if !slot.busy { w.destroy_buffer(slot.obj)? }
+    }
+    w.ring.slots.clear()
+    w.ring.width = 0
+    // Wayland pool sizes and offsets are signed 32-bit. Larger frames use a single buffer.
+    if size > std.i32.MAX / RING_SLOTS {
+        close_ring_file(std.mem.replace(mut w.ring.memfd, .None))
+        return
+    }
+    let total = size * RING_SLOTS
+    let file = memfd_alloc_bytes(c"bwl-client-frame", total.to_u64()) catch {
         std.os.Errno { code } => fail io_error(std.sys.io_of(code, "")),
     }
-    let raw = std.os.into_raw(move memfd)
+    errdefer std.sys.Net.close_quiet(move file)
+    // ConnBuf owns this duplicate until send or disconnect, even across a resize.
+    let copy = scm_dup_cloexec(file.borrow().raw_fd()) catch {
+        std.os.Errno { code } => fail io_error(std.sys.io_of(code, "")),
+    }
+    let slots = w.create_buffers(move copy, width.to_i32(), height.to_i32(), size, RING_SLOTS)?
+    w.ring.width = width
+    w.ring.height = height
+    w.ring.slots = move slots
+    close_ring_file(std.mem.replace(mut w.ring.memfd, .Some(move file)))
+}
+
+priv fn WaylandWindow.create_buffers(mut w: WaylandWindow, move file: std.os.Fd, width: i32, height: i32, size: i32, count: i32) -> Vec<ShmSlot>
+    needs { std.sys.Net } fails { ClientError } {
+    let raw = std.os.into_raw(move file)
+    let shm = w.shm_obj
     let pool = w.new_object(.Inert)
-    let buffer = w.new_object(.Buffer)
-    let callback = w.new_object(.FrameCallback)
-    let (shm, surface, version) = (w.shm_obj, w.surface_obj, w.compositor_version)
+    let slots: Vec<ShmSlot> = []
+    for i in 0i32..count {
+        slots.push(ShmSlot { obj: w.new_object(.Buffer), offset: i * size })
+    }
     w.queue() { mut m =>
         try {
-            bwl.proto.wayland.encode_wl_shm_create_pool(mut m, shm, pool, raw, size)?
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut m, shm, pool, raw, size * count)?
             let format = bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888
-            bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut m, pool, buffer, 0, width, height, width * 4, format)?
-            bwl.proto.wayland.encode_wl_shm_pool_destroy(mut m, pool)?
-            bwl.proto.wayland.encode_wl_surface_attach(mut m, surface, .Some(buffer), 0, 0)?
-            if version >= DAMAGE_BUFFER_SINCE {
-                bwl.proto.wayland.encode_wl_surface_damage_buffer(mut m, surface, 0, 0, width, height)?
-            } else {
-                bwl.proto.wayland.encode_wl_surface_damage(mut m, surface, 0, 0, width, height)?
+            for slot in slots {
+                bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut m, pool, slot.obj, slot.offset, width, height, width * 4, format)?
             }
-            bwl.proto.wayland.encode_wl_surface_frame(mut m, surface, callback)?
-            bwl.proto.wayland.encode_wl_surface_commit(mut m, surface)?
+            bwl.proto.wayland.encode_wl_shm_pool_destroy(mut m, pool)?
         }
     }?
     w.retire(pool)
-    let _ = w.flush()
+    move slots
+}
+
+priv fn WaylandWindow.write_frame(mut w: WaylandWindow, width: i32, height: i32, size: i32) -> u32
+    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    for i in 0..w.ring.slots.len() {
+        let slot = w.ring.slots[i]
+        if !slot.busy && std.os.borrow_fd_opt(w.ring.memfd) is .Some(fd) {
+            scm_pwrite_exact(fd.raw_fd(), w.xrgb_scratch, slot.offset.to_u64()) catch {
+                std.os.Errno { code } => fail io_error(std.sys.io_of(code, "")),
+            }
+            w.ring.slots[i].busy = true
+            return slot.obj
+        }
+    }
+    // Never block the caller or overwrite a buffer the compositor may still read.
+    let file = memfd_from_bytes(c"bwl-client-frame", w.xrgb_scratch, false) catch {
+        std.os.Errno { code } => fail io_error(std.sys.io_of(code, "")),
+    }
+    let slots = w.create_buffers(move file, width, height, size, 1)?
+    slots[0].obj
 }
 
 /// Runs one turn: sends what is queued, waits on `poller` up to `timeout_ns` (`.None`: until something
@@ -326,7 +433,9 @@ priv fn discard_window(move w: WaylandWindow) needs { std.sys.Net } {
     for fd in w.buf.drain_unclaimed_fds() {
         std.sys.Net.close_quiet(move std.os.from_raw(fd))
     }
-    let WaylandWindow { sock, .. } = move w
+    let WaylandWindow { sock, ring, .. } = move w
+    let ShmRing { memfd, .. } = move ring
+    close_ring_file(move memfd)
     std.sys.Net.close_quiet(move sock)
 }
 
@@ -342,6 +451,9 @@ priv fn open_connection(path: str, config: ClientWindowConfig, token: std.sys.To
         sock: move sock,
         token,
         buf: ConnBuf.new(),
+        ring: ShmRing { memfd: .None, slots: [] },
+        frame_writer: WireWriter.new(),
+        xrgb_scratch: [],
         rx_scratch: Vec.filled(CLIENT_RX_CHUNK, 0),
         ready_scratch: [],
         early: [],
@@ -615,8 +727,13 @@ priv fn WaylandWindow.handle_event(mut w: WaylandWindow, id: u32, object: Client
             }
         }
         .Buffer(.Release) => {
-            w.queue() { mut m => try bwl.proto.wayland.encode_wl_buffer_destroy(mut m, id) }?
-            w.retire(id)
+            for i in 0..w.ring.slots.len() {
+                if w.ring.slots[i].obj == id {
+                    w.ring.slots[i].busy = false
+                    return
+                }
+            }
+            w.destroy_buffer(id)?
         }
         .Seat(.Capabilities(capabilities)) => w.update_input(capabilities)?
         .Seat(.Name(_)) => ()
@@ -760,8 +877,7 @@ priv fn frame_bytes(canvas: PixelCanvas) -> i32 fails { ClientError } {
 }
 
 /// RGBA bytes as little-endian XRGB8888, opaque.
-priv fn to_xrgb(rgba: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(rgba.len(), 255)
+priv fn to_xrgb_into(rgba: [u8], mut out: Vec<u8>) {
+    if out.len() != rgba.len() { out = Vec.filled(rgba.len(), 255) }
     copy_opaque_row(rgba, mut out.slice_mut(0, rgba.len()))
-    out
 }
