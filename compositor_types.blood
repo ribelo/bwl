@@ -15,9 +15,13 @@ pub struct CompositorConfig {
     pub output_refresh_mhz: i32 = 60000
     pub output_name: str = "HEADLESS-1"
     pub seat_name: str = "seat0"
-    /// When true, the compositor fires committed `wl_surface.frame` callbacks on step so headless
-    /// Chromium/Electron/GTK/terminal clients never throttle rendering or timers.
+    /// When true, the compositor fires committed `wl_surface.frame` callbacks paced by
+    /// `frame_interval_ms` so headless Chromium/Electron/GTK/terminal clients never throttle
+    /// rendering or spin unboundedly on every commit.
     pub auto_frame_callbacks: bool = true
+    /// Minimum milliseconds between synthetic `wl_surface.frame` callbacks per surface (`16` ≈ 60 Hz;
+    /// `0` fires immediately on every commit).
+    pub frame_interval_ms: u32 = 16
 }
 
 /// Snapshot of a mapped or tracked toplevel window managed by `Compositor`.
@@ -60,6 +64,15 @@ pub enum CompositorError {
     NoCommittedBuffer { surface: SurfaceId }
     Shm { detail: str }
     InvalidInput { detail: str }
+}
+
+/// Bounding box of a window's committed layer tree without pixel compositing.
+@derive(Copy, std.Eq, std.Show)
+pub struct WindowBounds {
+    pub origin_x: i32
+    pub origin_y: i32
+    pub width: u32
+    pub height: u32
 }
 
 /// Result of capturing a window's committed buffer tree (root + subsurfaces + optional popups).

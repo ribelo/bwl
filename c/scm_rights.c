@@ -31,6 +31,8 @@ enum {
     BWL_F_SEAL_GROW = 4,
     BWL_F_SEAL_WRITE = 8,
     BWL_SEEK_SET = 0,
+    BWL_O_CLOEXEC = 02000000,
+    BWL_O_NONBLOCK = 04000,
     BWL_EINTR = 4,
     BWL_EIO = 5,
     BWL_EINVAL = 22,
@@ -70,6 +72,8 @@ extern ssize_t recvmsg(int fd, struct bwl_msghdr *msg, int flags);
 extern int memfd_create(const char *name, unsigned int flags);
 extern int fcntl(int fd, int cmd, ...);
 extern ssize_t write(int fd, const void *buf, size_t count);
+extern ssize_t pread(int fd, void *buf, size_t count, int64_t offset);
+extern int pipe2(int pipefd[2], int flags);
 extern int64_t lseek(int fd, int64_t offset, int whence);
 extern int close(int fd);
 
@@ -290,4 +294,48 @@ int32_t bwl_scm_memfd_create(const char *name, const uint8_t *data, size_t data_
     }
 
     return (int32_t)fd;
+}
+
+int32_t bwl_scm_pread_exact(int32_t fd, uint8_t *buf, size_t len, int64_t offset) {
+    if (fd < 0 || offset < 0) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (buf == nullptr) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n;
+        do {
+            n = pread(fd, buf + done, len - done, offset + (int64_t)done);
+        } while (n < 0 && *__errno_location() == BWL_EINTR);
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            *__errno_location() = BWL_EIO;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+int32_t bwl_scm_pipe_nonblock(int32_t *read_fd_out, int32_t *write_fd_out) {
+    if (read_fd_out == nullptr || write_fd_out == nullptr) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    int fds[2] = {-1, -1};
+    if (pipe2(fds, BWL_O_CLOEXEC | BWL_O_NONBLOCK) < 0) {
+        return -1;
+    }
+    *read_fd_out = (int32_t)fds[0];
+    *write_fd_out = (int32_t)fds[1];
+    return 0;
 }

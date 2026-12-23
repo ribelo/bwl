@@ -13,6 +13,10 @@ pub shareable extern service ScmSys {
     priv fn recv_with_fds(fd: i32, mut data: [u8], mut fds: [i32], mut fds_out: u64) -> i64 fails { std.os.Errno } = "bwl_scm_recv"
     @target(os: "linux")
     priv fn memfd_create(name: std.ffi.CStr, data: [u8], seal_ro: i32) -> i32 fails { std.os.Errno } = "bwl_scm_memfd_create"
+    @target(os: "linux")
+    priv fn pread_exact(fd: i32, mut buf: [u8], offset: i64) -> i32 fails { std.os.Errno } = "bwl_scm_pread_exact"
+    @target(os: "linux")
+    priv fn pipe_nonblock(mut read_fd: i32, mut write_fd: i32) -> i32 fails { std.os.Errno } = "bwl_scm_pipe_nonblock"
 }
 
 /// Result of one `recv_with_fds` call on a non-blocking Unix domain socket.
@@ -51,4 +55,24 @@ pub fn memfd_from_bytes(name: std.ffi.CStr, data: [u8], seal_ro: bool) -> std.os
     let flag: i32 = if seal_ro { 1 } else { 0 }
     let raw: i32 = ScmSys.memfd_create(name, data, flag)?
     std.os.from_raw(raw)
+}
+
+/// Reads exactly `buf.len()` bytes from `fd` at `offset` via `pread(2)`, never raising `SIGBUS`
+/// when a client concurrently truncates a `wl_shm` backing file (returns `EIO` instead).
+pub fn scm_pread_exact(fd: i32, mut buf: [u8], offset: u64) needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let _ = ScmSys.pread_exact(fd, mut buf, offset.to_i64())?
+}
+
+/// Creates a `CLOEXEC | NONBLOCK` OS pipe pair `(read_fd, write_fd)` for Wayland clipboard transfers.
+pub fn scm_pipe_nonblock() -> (std.os.Fd, std.os.Fd) needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let r: i32 = -1
+    let w: i32 = -1
+    let _ = ScmSys.pipe_nonblock(mut r, mut w)?
+    (std.os.from_raw(r), std.os.from_raw(w))
 }

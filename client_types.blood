@@ -33,6 +33,8 @@ pub enum ClientEvent {
     Key { time_ms: u32, key: u32, pressed: bool }
     /// Keyboard modifier masks updated.
     Modifiers { depressed: u32, latched: u32, locked: u32, group: u32 }
+    /// Host compositor revoked keyboard focus from our window (release held modifiers).
+    KeyboardLeave
     /// Pointer entered our surface at surface-local coordinates.
     PointerEnter { sx: Fixed, sy: Fixed }
     /// Pointer left our surface.
