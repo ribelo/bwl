@@ -258,7 +258,7 @@ pub fn Compositor.windows(c: Compositor) -> Vec<WindowSnapshot> {
 /// The toplevel `surface`, or `.None` when it is no longer (or never was) one.
 ///
 /// Its size is that of the window geometry if the client set one, else that of its buffer, and `0` while
-/// it has no content. `pid` is `0`, unknown: [[SocketIo]] has no operation for peer credentials.
+/// it has no content. `pid` is the process that connected, or `0` when the kernel does not tell.
 pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<WindowSnapshot> {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return .None }
     let .Some(state) = c.surfaces.get_view(surface) else { return .None }
@@ -273,11 +273,15 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
             _ => ()
         }
     }
+    let pid = match c.server.client_view(rec.client) {
+        .Some(conn) => conn.pid
+        .None => 0
+    }
     .Some(WindowSnapshot {
         surface_id: surface,
         client_id: rec.client,
         wl_surface_obj: rec.surface_obj,
-        pid: 0,
+        pid,
         app_id: toplevel.app_id.clone(),
         title: toplevel.title.clone(),
         parent: toplevel.parent,
@@ -360,31 +364,31 @@ pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: 
     c.send_actions(actions)
 }
 
-/// Moves the pointer to `(sx, sy)` of exactly `surface`: popups and sub-surfaces above it are not
-/// looked for.
+/// Moves the pointer to `(sx, sy)`, seen from the top-left corner of `surface`. The topmost popup or
+/// sub-surface of its window there gets the event, in its own coordinates.
 pub fn Compositor.inject_pointer_move(mut c: Compositor, surface: SurfaceId, time_ms: u32, sx: Fixed, sy: Fixed)
     needs { SocketIo } fails { CompositorError } {
-    let (client, obj) = c.input_target(surface)?
+    let (client, target, obj, x, y) = c.resolve_pointer_target(surface, sx, sy)?
     let actions: Vec<SeatAction> = []
-    c.seat.send_pointer_move(client, surface.raw, obj, time_ms, sx, sy, mut actions)
+    c.seat.send_pointer_move(client, target.raw, obj, time_ms, x, y, mut actions)
     c.send_actions(actions)
 }
 
-/// Presses or releases an evdev button at `(sx, sy)`.
+/// Presses or releases an evdev button at `(sx, sy)`, aimed as [[Compositor.inject_pointer_move]] does.
 pub fn Compositor.inject_pointer_button(mut c: Compositor, surface: SurfaceId, time_ms: u32, button: u32, pressed: bool, sx: Fixed, sy: Fixed)
     needs { SocketIo } fails { CompositorError } {
-    let (client, obj) = c.input_target(surface)?
+    let (client, target, obj, x, y) = c.resolve_pointer_target(surface, sx, sy)?
     let actions: Vec<SeatAction> = []
-    c.seat.send_pointer_button(client, surface.raw, obj, time_ms, button, pressed, sx, sy, mut actions)
+    c.seat.send_pointer_button(client, target.raw, obj, time_ms, button, pressed, x, y, mut actions)
     c.send_actions(actions)
 }
 
-/// Scrolls by `(dx, dy)` at `(sx, sy)`.
+/// Scrolls by `(dx, dy)` at `(sx, sy)`, aimed as [[Compositor.inject_pointer_move]] does.
 pub fn Compositor.inject_pointer_scroll(mut c: Compositor, surface: SurfaceId, time_ms: u32, dx: Fixed, dy: Fixed, sx: Fixed, sy: Fixed)
     needs { SocketIo } fails { CompositorError } {
-    let (client, obj) = c.input_target(surface)?
+    let (client, target, obj, x, y) = c.resolve_pointer_target(surface, sx, sy)?
     let actions: Vec<SeatAction> = []
-    c.seat.send_pointer_scroll(client, surface.raw, obj, time_ms, dx, dy, sx, sy, mut actions)
+    c.seat.send_pointer_scroll(client, target.raw, obj, time_ms, dx, dy, x, y, mut actions)
     c.send_actions(actions)
 }
 
@@ -1735,6 +1739,35 @@ priv fn Compositor.input_target(c: Compositor, surface: SurfaceId) -> (u64, u32)
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
     if state.committed_buffer is .None { fail .NoCommittedBuffer { surface } }
     (state.client_id, state.wl_surface_obj)
+}
+
+/// The client, surface and `wl_surface` under `(wx, wy)` of `root`, and that point in the surface's own
+/// coordinates: the topmost popup or sub-surface there, else `root` itself, even beyond its edges.
+priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> (u64, SurfaceId, u32, Fixed, Fixed)
+    fails { CompositorError } {
+    let (root_client, root_obj) = c.input_target(root)?
+    let layers = c.surfaces.collect_window_layers(root)
+    for back in 0..layers.len() {
+        let layer = layers[layers.len() - 1 - back]
+        let .Some(rec) = c.recs.lookup(layer.surface.raw) else { continue }
+        let .Some(buffer) = c.shm.get_buffer(BufferId { raw: layer.buffer.raw }) else { continue }
+        let x = offset_within(wx, layer.x, buffer.width, rec.scale)
+        let y = offset_within(wy, layer.y, buffer.height, rec.scale)
+        if x is .Some(sx) && y is .Some(sy) {
+            return (rec.client.raw, layer.surface, rec.surface_obj, sx, sy)
+        }
+    }
+    (root_client, root, root_obj, wx, wy)
+}
+
+/// How far `at` lies into the extent that starts at `start` and is `pixels` buffer pixels long, or
+/// `.None` outside it. Computed in 64 bits, since the client chooses `start`, `pixels` and `scale`.
+priv fn offset_within(at: Fixed, start: i32, pixels: u32, scale: i32) -> Option<Fixed> {
+    let offset = at.raw.to_i64() - start.to_i64() * 256
+    if offset < 0 || offset * scale.to_i64() >= pixels.to_i64() * 256 || offset > std.i32.MAX.to_i64() {
+        return .None
+    }
+    .Some(Fixed { raw: offset.to_i32() })
 }
 
 /// Queues the events the seat decided on, in order.

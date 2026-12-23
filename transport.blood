@@ -42,6 +42,8 @@ pub service SocketIo default SocketIo.Live {
     fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError };
     /// Writes once. `data` must not be empty; the caller keeps its copies of `fds`.
     fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError };
+    /// The process at the other end of a connected socket, or `0` when the kernel does not tell.
+    fn peer_pid(fd: i32) -> i32;
     /// Closes a descriptor the caller owns.
     fn close_fd(fd: i32);
 }
@@ -73,6 +75,14 @@ pub layer SocketIo.Live: SocketIo needs { std.sys.Unix, std.sys.Net, ScmSys } {
             .Sent(scm_send_raw(fd, data, fds)?)
         } catch {
             std.os.Errno { code } => if code == std.os.EAGAIN { .WouldBlock } else { fail std.sys.io_of(code, "") },
+        }
+    }
+    fn peer_pid(fd: i32) -> i32 {
+        let s = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move s) }
+        match (try std.sys.Unix.peer(s)).ok() {
+            .Some(peer) => peer.pid() ?? 0
+            .None => 0
         }
     }
     fn close_fd(fd: i32) {

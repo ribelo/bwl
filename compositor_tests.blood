@@ -499,6 +499,124 @@ test "compositor: sub-surfaces and popups are placed, counted, moved and capture
     }
 }
 
+/// Asserts that the pointer last entered `surface`, at the whole coordinates `(x, y)`.
+priv fn assert_entered(p: TestPeer, surface: u32, x: i32, y: i32) fails { WireError, std.NotFound } {
+    let enter = bwl.proto.wayland.WL_POINTER_EVT_ENTER
+    assert peer_arg(p, PEER_POINTER, enter, 1)? == surface
+    assert peer_arg(p, PEER_POINTER, enter, 2)? == (x * 256).to_u32()
+    assert peer_arg(p, PEER_POINTER, enter, 3)? == (y * 256).to_u32()
+}
+
+@timeout(ms: 20000)
+test "compositor: pointer input aimed at a window reaches the topmost popup or sub-surface there" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("wl")?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "hit")?
+        peer_buffer(p, c"bwl-comp-hit", 30, 200, 150, 0xff0000ff)?
+        peer_buffer(p, c"bwl-comp-hit", 32, 60, 50, 0xffff0000)?
+        peer_buffer(p, c"bwl-comp-hit", 34, 100, 60, 0xff00ff00)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        // A sub-surface at (120, 70), partly below the popup at (50, 40).
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 50)?
+                bwl.proto.wayland.encode_wl_subcompositor_get_subsurface(mut w, PEER_SUBCOMPOSITOR, 51, 50, win.surface)?
+                bwl.proto.wayland.encode_wl_subsurface_set_position(mut w, 51, 120, 70)?
+            }
+        }?
+        peer_draw(p, 50, 33)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_wm_base_create_positioner(mut w, PEER_WM_BASE, 60)?
+                bwl.proto.xdg_shell.encode_xdg_positioner_set_size(mut w, 60, 100, 60)?
+                bwl.proto.xdg_shell.encode_xdg_positioner_set_anchor_rect(mut w, 60, 50, 40, 1, 1)?
+                bwl.proto.xdg_shell.encode_xdg_positioner_set_anchor(mut w, 60, bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_TOP_LEFT)?
+                bwl.proto.xdg_shell.encode_xdg_positioner_set_gravity(mut w, 60, bwl.proto.xdg_shell.XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)?
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 61)?
+                bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 62, 61)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_popup(mut w, 62, 63, .Some(win.xdg), 60)?
+                bwl.proto.wayland.encode_wl_surface_commit(mut w, 61)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, 61, 62, 35)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        assert c.windows()[0].popup_count == 1 && c.windows()[0].subsurface_count == 1
+
+        // Where the click lands: aimed at, then the surface hit and the point in it. Neighbours differ
+        // in surface, so that each click enters one.
+        let clicks: Vec<((i32, i32), (u32, i32, i32))> = [
+            ((70, 55), (61, 20, 15)),
+            ((10, 10), (20, 10, 10)),
+            // The popup is above the sub-surface, and begins at its corner but ends before the opposite one.
+            ((130, 80), (61, 80, 40)),
+            ((150, 100), (50, 30, 30)),
+            ((50, 40), (61, 0, 0)),
+            ((49, 40), (20, 49, 40)),
+            ((149, 99), (61, 99, 59)),
+            // Beyond every surface the window itself is meant.
+            ((300, -5), (20, 300, -5)),
+        ]
+        for (aim, hit) in clicks {
+            p.log.clear()
+            c.inject_pointer_button(window, 1, 272, true, Fixed.from_int(aim.0), Fixed.from_int(aim.1))?
+            c.inject_pointer_button(window, 2, 272, false, Fixed.from_int(aim.0), Fixed.from_int(aim.1))?
+            peer_turn(mut c, mut poller, mut seen)?
+            peer_read(mut p)?
+            assert_entered(p, hit.0, hit.1, hit.2)?
+            let (enter, button) = (bwl.proto.wayland.WL_POINTER_EVT_ENTER, bwl.proto.wayland.WL_POINTER_EVT_BUTTON)
+            assert peer_count(p, PEER_POINTER, enter) == 1 && peer_count(p, PEER_POINTER, button) == 2
+            assert peer_index(p, PEER_POINTER, enter) < peer_index(p, PEER_POINTER, button)
+        }
+
+        // Moving and scrolling aim the same way.
+        p.log.clear()
+        c.inject_pointer_move(window, 3, Fixed.from_int(70), Fixed.from_int(55))?
+        c.inject_pointer_move(window, 4, Fixed.from_int(71), Fixed.from_int(57))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert_entered(p, 61, 20, 15)?
+        assert peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_MOTION, 1)? == 21 * 256
+        assert peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_MOTION, 2)? == 17 * 256
+        c.inject_pointer_scroll(window, 5, Fixed.from_int(0), Fixed.from_int(15), Fixed.from_int(160), Fixed.from_int(90))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert_entered(p, 50, 40, 20)?
+        assert peer_count(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_AXIS) == 1
+
+        // At scale 2 the same popup buffer covers a quarter of the area.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, 61, 2) }?
+        peer_draw(p, 61, 35)?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.inject_pointer_move(window, 6, Fixed.from_int(99), Fixed.from_int(69))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert_entered(p, 61, 49, 29)?
+        c.inject_pointer_move(window, 7, Fixed.from_int(100), Fixed.from_int(69))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert_entered(p, 20, 100, 69)?
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
 @timeout(ms: 20000)
 test "compositor: a buffer destroyed on screen stays capturable, and a hidden window can be shown again" {
     provide {
@@ -941,6 +1059,9 @@ test "compositor live: foot maps, renders glyphs, echoes an injected key, and le
         assert seen.find_index({ e => e is .WindowDamaged { surface, .. } && surface == window }).is_some()
         let .Some(snapshot) = c.window_snapshot(window) else { fail std.NotFound {} }
         assert snapshot.app_id == "foot" && snapshot.mapped && snapshot.width > 0 && snapshot.height > 0
+        // `env` became foot, so the process started is the one that connected.
+        std.sys.Stdio.eprintln("foot pid: spawned ${child.pid()}, snapshot ${snapshot.pid}")
+        assert snapshot.pid > 0 && snapshot.pid.to_i64() == child.pid().to_i64()
 
         let before = c.capture_window(window, true)?
         assert before.canvas.width > 0 && before.canvas.height > 0

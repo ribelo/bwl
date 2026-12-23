@@ -46,6 +46,8 @@ pub struct ClientId {
 pub struct ClientConn {
     pub id: ClientId
     pub fd: i32
+    /// The process that connected, or `0` when unknown.
+    pub pid: i32
     pub buf: ConnBuf
     pub objects: ObjectMap
     /// The client overran its send backlog; the next `step` disconnects it.
@@ -348,6 +350,7 @@ priv fn Server.admit(mut s: Server, mut poller: std.sys.Poller, fd: i32, mut out
     s.clients.insert(id.raw, ClientConn {
         id,
         fd,
+        pid: SocketIo.peer_pid(fd),
         buf: ConnBuf.new(),
         objects: ObjectMap.with_key(s.object_key),
         closing: false,

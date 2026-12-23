@@ -81,6 +81,7 @@ priv layer MockSocketIo(io: std.sync.Shared<std.sync.Mutex<MockIo>>): SocketIo {
             }
         }
     }
+    fn peer_pid(_fd: i32) -> i32 { 0 }
     fn close_fd(fd: i32) {
         std.sync.Shared.with_mutex(io) { mut st => st.closed.push(fd) }
     }
