@@ -1,0 +1,52 @@
+/// Public contracts for `bwl` Phase 2 reusable pure-Blood `wayland-client` (`WaylandWindow`).
+///
+/// Zero `libwayland-client` C dependency: speaks Wayland directly over `AF_UNIX` + `SCM_RIGHTS`
+/// using the same `WireWriter`/`WireReader`/`ConnBuf` and generated `bwl.proto.{wayland, xdg_shell}`
+/// modules as `bwl.Compositor`. Used by `argos attach` (nested viewer inside `niri`) and reusable by
+/// any standalone Blood Wayland client.
+namespace bwl
+
+/// Configuration for opening a client-side `xdg_toplevel` Wayland window.
+pub struct ClientWindowConfig {
+    pub title: str = "bwl"
+    pub app_id: str = "bwl"
+    pub width: u32 = 1280
+    pub height: u32 = 800
+}
+
+/// Input and lifecycle events received by a `WaylandWindow` client from the host compositor.
+@derive(Copy, std.Eq, std.Show)
+pub enum ClientEvent {
+    /// Host compositor requested a window size (0 means client chooses).
+    Configured { width: u32, height: u32, serial: u32 }
+    /// Host compositor asked the window to close (e.g. `Mod+Shift+Q` or close button).
+    CloseRequested
+    /// Keyboard key press/release (Linux evdev keycode).
+    Key { time_ms: u32, key: u32, pressed: bool }
+    /// Keyboard modifier masks updated.
+    Modifiers { depressed: u32, latched: u32, locked: u32, group: u32 }
+    /// Pointer entered our surface at surface-local coordinates.
+    PointerEnter { sx: Fixed, sy: Fixed }
+    /// Pointer left our surface.
+    PointerLeave
+    /// Pointer moved to surface-local coordinates.
+    PointerMotion { time_ms: u32, sx: Fixed, sy: Fixed }
+    /// Pointer button press/release (Linux input event code, e.g. `BTN_LEFT = 272`).
+    PointerButton { time_ms: u32, button: u32, pressed: bool }
+    /// Pointer scroll delta (`dx` horizontal, `dy` vertical).
+    PointerScroll { time_ms: u32, dx: Fixed, dy: Fixed }
+    /// Host compositor signaled `wl_surface.frame` done: ready for the next presented frame.
+    FrameDone { time_ms: u32 }
+    /// Host compositor closed the Wayland connection.
+    Disconnected
+}
+
+/// Failures raised while connecting or driving a `WaylandWindow`.
+@derive(std.Eq, std.Show)
+pub enum ClientError {
+    MissingDisplay
+    Io { detail: str }
+    Protocol { detail: str }
+    MissingGlobal { interface: str }
+    InvalidFrame { detail: str }
+}
