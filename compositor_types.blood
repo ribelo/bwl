@@ -1,0 +1,72 @@
+/// Public contracts for `bwl.Compositor` (Phase 1 headless `wl_shm` Wayland compositor).
+///
+/// Shared between `argos` (`FocusPolicy.PerClientSpoofed`, synthetic frame callbacks, direct
+/// per-window capture/input) and future `vein` (`FocusPolicy.SingleActive`, desktop output loop).
+namespace bwl
+
+/// Configuration for a `bwl.Compositor` instance.
+pub struct CompositorConfig {
+    pub focus_policy: FocusPolicy = FocusPolicy.PerClientSpoofed
+    pub default_window_w: i32 = 1280
+    pub default_window_h: i32 = 800
+    pub output_w: i32 = 1920
+    pub output_h: i32 = 1080
+    pub output_scale: i32 = 1
+    pub output_refresh_mhz: i32 = 60000
+    pub output_name: str = "HEADLESS-1"
+    pub seat_name: str = "seat0"
+    /// When true, the compositor fires committed `wl_surface.frame` callbacks on step so headless
+    /// Chromium/Electron/GTK/terminal clients never throttle rendering or timers.
+    pub auto_frame_callbacks: bool = true
+}
+
+/// Snapshot of a mapped or tracked toplevel window managed by `Compositor`.
+@derive(std.Eq, std.Show)
+pub struct WindowSnapshot {
+    pub surface_id: SurfaceId
+    pub client_id: ClientId
+    pub wl_surface_obj: u32
+    pub pid: i32
+    pub app_id: str
+    pub title: str
+    pub parent: Option<SurfaceId>
+    pub width: u32
+    pub height: u32
+    pub damage_seq: u64
+    pub mapped: bool
+    pub popup_count: u32
+    pub subsurface_count: u32
+}
+
+/// Observable compositor events emitted by `Compositor.step`.
+@derive(std.Eq, std.Show)
+pub enum CompositorEvent {
+    ClientConnected { client: ClientId }
+    ClientDisconnected { client: ClientId }
+    WindowMapped { surface: SurfaceId, client: ClientId, app_id: str, title: str }
+    WindowUnmapped { surface: SurfaceId, client: ClientId }
+    WindowTitleChanged { surface: SurfaceId, title: str }
+    WindowAppIdChanged { surface: SurfaceId, app_id: str }
+    WindowDamaged { surface: SurfaceId, damage_seq: u64 }
+    /// Pass-through poll event for external fds/wakers registered on the shared `std.sys.Poller`.
+    External { event: std.sys.PollEvent }
+}
+
+/// Errors returned by high-level `Compositor` control operations.
+@derive(std.Eq, std.Show)
+pub enum CompositorError {
+    Io { detail: str }
+    WindowNotFound { surface: SurfaceId }
+    NoCommittedBuffer { surface: SurfaceId }
+    Shm { detail: str }
+    InvalidInput { detail: str }
+}
+
+/// Result of capturing a window's committed buffer tree (root + subsurfaces + optional popups).
+pub struct CapturedWindow {
+    pub surface_id: SurfaceId
+    pub damage_seq: u64
+    pub origin_x: i32
+    pub origin_y: i32
+    pub canvas: PixelCanvas
+}
