@@ -413,6 +413,96 @@ test "extreme offsets and deep trees do not trap" {
     assert layers[2000].x == std.i32.MAX && layers[2000].y == std.i32.MIN
 }
 
+priv fn test_op(add: bool, x: i32, y: i32, width: i32, height: i32) -> RegionOp {
+    RegionOp { add, rect: test_rect(x, y, width, height) }
+}
+
+/// Whether `r` holds the whole coordinates `(x, y)`.
+priv fn test_holds(r: InputRegion, x: i32, y: i32) -> bool {
+    r.contains(Fixed.from_int(x), Fixed.from_int(y))
+}
+
+/// The committed input region of a live surface.
+priv fn test_region(t: SurfaceTable, id: SurfaceId) -> Option<InputRegion> {
+    match t.get_view(id) {
+        .Some(s) => .Some(s.input_region.clone())
+        .None => .None
+    }
+}
+
+test "the last operation over a point decides whether an input region holds it" {
+    assert test_holds(.Infinite, -8_000_000, 8_000_000)
+    assert !test_holds(.Ops([]), 0, 0)
+    let ring = InputRegion.Ops([test_op(true, 0, 0, 100, 80), test_op(false, 20, 20, 40, 40), test_op(true, 30, 30, 5, 5)])
+    assert test_holds(ring, 0, 0) && test_holds(ring, 19, 20) && test_holds(ring, 60, 20) && test_holds(ring, 20, 60)
+    assert !test_holds(ring, 20, 20) && !test_holds(ring, 59, 59) && !test_holds(ring, 35, 30)
+    assert test_holds(ring, 30, 30) && test_holds(ring, 34, 34)
+    assert !test_holds(.Ops([test_op(false, 0, 0, 10, 10)]), 5, 5)
+    // An empty rectangle, or one of negative size, covers nothing.
+    let sizes: Vec<(i32, i32)> = [(0, 10), (10, 0), (-10, 10), (10, -10)]
+    for size in sizes {
+        assert !test_holds(.Ops([test_op(true, 0, 0, size.0, size.1)]), 0, 0)
+        assert test_holds(.Ops([test_op(true, 0, 0, 10, 10), test_op(false, 0, 0, size.0, size.1)]), 0, 0)
+    }
+}
+
+test "input region edges are half-open to the fraction, and extreme rectangles do not trap" {
+    let box = InputRegion.Ops([test_op(true, -3, 5, 10, 2)])
+    let (left, right, top, bottom): (i32, i32, i32, i32) = (-768, 1792, 1280, 1792)
+    assert box.contains(Fixed { raw: left }, Fixed { raw: top }) && box.contains(Fixed { raw: right - 1 }, Fixed { raw: bottom - 1 })
+    assert !box.contains(Fixed { raw: left - 1 }, Fixed { raw: top }) && !box.contains(Fixed { raw: right }, Fixed { raw: top })
+    assert !box.contains(Fixed { raw: left }, Fixed { raw: top - 1 }) && !box.contains(Fixed { raw: left }, Fixed { raw: bottom })
+
+    let (low, high) = (std.i32.MIN, std.i32.MAX)
+    let (first, last) = (Fixed { raw: low }, Fixed { raw: high })
+    let negative = InputRegion.Ops([test_op(true, low, low, high, high)])
+    assert negative.contains(first, first) && negative.contains(Fixed { raw: -257 }, first)
+    assert !negative.contains(Fixed { raw: -256 }, first) && !negative.contains(last, last)
+    let beyond = InputRegion.Ops([test_op(true, high, high, high, high)])
+    assert !beyond.contains(last, last) && !beyond.contains(first, first)
+    assert InputRegion.Ops([test_op(true, 8_388_607, 8_388_607, high, high)]).contains(last, last)
+    assert !InputRegion.Ops([test_op(true, low, low, low, low)]).contains(first, first)
+}
+
+test "an input region takes effect with the commit, and a synchronized one with the parent's" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let small = InputRegion.Ops([test_op(true, 0, 0, 5, 5)])
+    t.set_input_region(root, small)?
+    assert test_region(t, root) == .Some(.Infinite)
+    // A region alone is no visible change.
+    assert t.commit(root)? == CommitOutcome { damage_seq: 1 }
+    assert test_region(t, root) == .Some(small.clone())
+    let _ = t.commit(root)?
+    assert test_region(t, root) == .Some(small.clone())
+
+    let child = test_child(mut t, root)?
+    t.set_input_region(child, small)?
+    let _ = t.commit(child)?
+    // A later commit without a region keeps the one that waits, and a later region replaces it.
+    let _ = t.commit(child)?
+    assert test_region(t, child) == .Some(.Infinite)
+    let _ = t.commit(root)?
+    assert test_region(t, child) == .Some(small.clone())
+    t.set_input_region(child, .Infinite)?
+    let _ = t.commit(child)?
+    t.set_input_region(child, .Ops([]))?
+    let _ = t.commit(child)?
+    t.set_input_region(child, .Infinite)?
+    assert test_region(t, child) == .Some(small.clone())
+    let _ = t.commit(root)?
+    assert test_region(t, child) == .Some(.Ops([]))
+    // Leaving synchronized mode applies what waited, but not what was never committed.
+    t.set_input_region(child, small)?
+    let _ = t.commit(child)?
+    t.set_input_region(child, .Infinite)?
+    let _ = t.subsurface_set_sync(child, false)?
+    assert test_region(t, child) == .Some(small.clone())
+    let _ = t.commit(child)?
+    assert test_region(t, child) == .Some(.Infinite)
+    assert test_error(try t.set_input_region(SurfaceId { raw: 99 }, .Infinite)) == .Some(.NotFound)
+}
+
 /// One client request or compositor act on surface `id`. `Parent` operations name the other surface.
 @derive(Copy, std.Eq, std.Show)
 priv enum SurfaceOp {
@@ -421,6 +511,8 @@ priv enum SurfaceOp {
     Damage
     Frame
     TakeFrames
+    /// Accepting input everywhere, or nowhere.
+    Region { open: bool }
     Commit
     AssignXdg
     AssignToplevel
@@ -454,6 +546,8 @@ priv enum SurfaceFault {
     CallbackLost
     /// The outcome's map transition disagrees with the state.
     TransitionWrong
+    /// An input region was lost, or applied by anything but its commit.
+    RegionBroken
     /// A refused operation changed the table.
     RefusalChanged
 }
@@ -465,6 +559,7 @@ priv fn model_fault_name(fault: SurfaceFault) -> str {
         .BufferLost => "buffer"
         .CallbackLost => "callback"
         .TransitionWrong => "transition"
+        .RegionBroken => "region"
         .RefusalChanged => "refusal"
     }
 }
@@ -482,6 +577,8 @@ priv enum SurfacePlant {
     StuckCache
     ForgetTransition
     ChangeOnRefusal
+    ApplyRegionEarly
+    LoseCachedRegion
 }
 
 @derive(std.Eq, std.Hash)
@@ -504,6 +601,7 @@ priv struct SurfaceModel {
     sync: bool = false
     /// Moving and restacking sub-surfaces.
     arrange: bool = false
+    regions: bool = false
     plant: SurfacePlant = .None
 }
 
@@ -555,6 +653,7 @@ priv fn model_run(mut t: SurfaceTable, act: SurfaceAct, mut released: Vec<Buffer
         .TakeFrames => {
             let _ = t.take_frame_callbacks(id)
         }
+        .Region(open) => t.set_input_region(id, model_region(open))?
         .Commit => return .Some(t.commit(id)?)
         .AssignXdg => t.assign_xdg_surface(id)?
         .AssignToplevel => t.assign_toplevel(id, 0, 0, false)?
@@ -575,6 +674,47 @@ priv fn model_run(mut t: SurfaceTable, act: SurfaceAct, mut released: Vec<Buffer
         }
     }
     .None
+}
+
+priv fn model_region(open: bool) -> InputRegion {
+    if open { .Infinite } else { .Ops([]) }
+}
+
+/// The input region `s` has once every commit so far is applied.
+priv fn model_committed_region(s: SurfaceState) -> InputRegion {
+    if s.cached is .Some(change) && change.input_region is .Some(waiting) {
+        return waiting.clone()
+    }
+    s.input_region.clone()
+}
+
+/// Whether `act` kept every input region, moved the pending one along only by a commit of its surface, and
+/// applied it only when that commit was.
+priv fn model_regions_kept(before: SurfaceTable, after: SurfaceTable, act: SurfaceAct) -> bool {
+    for s in after.surfaces {
+        let .Some(old) = before.get_view(s.id) else { return false }
+        let own = s.id == act.id
+        let pending: Option<InputRegion> = match act.op {
+            .Region(open) if own => .Some(model_region(open))
+            .Commit if own => .None
+            _ => old.pending_input_region.clone()
+        }
+        let committed = model_committed_region(old)
+        if act.op is .Commit && own && old.pending_input_region is .Some(asked) {
+            committed = asked.clone()
+        }
+        if s.pending_input_region != pending || model_committed_region(s) != committed {
+            return false
+        }
+        let may_apply = act.op is .Commit | .Sync(_) && !surface_is_synchronized(after, act.id)
+        if !may_apply && s.input_region != old.input_region {
+            return false
+        }
+        if act.op is .Commit && own && may_apply && s.input_region != committed {
+            return false
+        }
+    }
+    true
 }
 
 priv fn model_serials(t: SurfaceTable, id: SurfaceId) -> ConfigureState {
@@ -602,6 +742,10 @@ priv fn model_plant(m: SurfaceModel, before: SurfaceTable, mut t: SurfaceTable, 
                 t.surfaces[at].subsurface = .Some(SubsurfaceState { parent })
                 t.surfaces[above].subsurface = .Some(SubsurfaceState { parent: act.id })
             }
+        }
+        .ApplyRegionEarly => if act.op is .Region(open) { t.surfaces[at].input_region = model_region(open) }
+        .LoseCachedRegion => if act.op is .Commit && surface_take_cached(mut t.surfaces[at]) is .Some(change) {
+            surface_put_cached(mut t.surfaces[at], SurfaceChange { input_region: .None, ..change })
         }
         .StuckCache => if act.op is .Sync(on) && !on && before.surfaces[at].subsurface is .Some(sub) {
             t.surfaces[at].cached = before.surfaces[at].cached.clone()
@@ -645,6 +789,9 @@ priv fn model_fault(before: SurfaceTable, after: SurfaceTable, act: SurfaceAct, 
 
     if act.op is .Commit | .Sync(_) && model_callbacks(before) != model_callbacks(after) {
         return .CallbackLost
+    }
+    if !model_regions_kept(before, after, act) {
+        return .RegionBroken
     }
     if outcome is .Some(out) && before.get_view(act.id) is .Some(s) && s.role != .Unassigned {
         let (had, has) = (model_has_content(before, act.id), model_has_content(after, act.id))
@@ -802,6 +949,10 @@ impl verify.Model<SurfaceModelState, SurfaceAct> for SurfaceModel {
                 out.push(SurfaceAct { id, op: .Move(0) })
                 out.push(SurfaceAct { id, op: .Move(1) })
             }
+            if m.regions {
+                out.push(SurfaceAct { id, op: .Region(true) })
+                out.push(SurfaceAct { id, op: .Region(false) })
+            }
             let waiting = state.table.surfaces[i].cached
             let quiet = waiting is .None || (waiting is .Some(change) && change.damage.is_empty())
             if m.damage && quiet && state.table.surfaces[i].pending_damage.is_empty() {
@@ -920,6 +1071,10 @@ test "proved: nested sub-surfaces" {
     model_prove(SurfaceModel { count: 3, slots: 1, sync: true }, 317980, 8366490)
 }
 
+test "proved: input regions of a sub-surface and its parent" {
+    model_prove(SurfaceModel { count: 2, slots: 1, sync: true, regions: true }, 68257, 1353240)
+}
+
 test "the models reach the states they are about" {
     let m = SurfaceModel { count: 2, slots: 1, xdg: true, damage: true }
     let space = verify.spec<SurfaceModel, SurfaceModelState, SurfaceAct>(m).explore(.{ name: "surfaces" })
@@ -952,5 +1107,7 @@ test "the checks catch planted bugs" {
         model_caught("keep_mapped", SurfaceModel { plant: .KeepMapped, ..xdg }, "state", "mapped-without-buffer"),
         model_caught("cycle", SurfaceModel { plant: .Cycle, ..tree }, "state", "cycle"),
         model_caught("stuck_cache", SurfaceModel { plant: .StuckCache, frames: false, ..tree }, "state", "stuck-cache"),
+        model_caught("early_region", SurfaceModel { plant: .ApplyRegionEarly, regions: true, ..tree }, "step", "region"),
+        model_caught("lost_region", SurfaceModel { plant: .LoseCachedRegion, regions: true, ..tree }, "step", "region"),
     ])
 }

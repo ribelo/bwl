@@ -622,6 +622,344 @@ test "compositor: pointer input aimed at a window reaches the topmost popup or s
     }
 }
 
+/// The surface the pointer is in and its place there, in 256ths, from all enters and motions so far.
+priv fn peer_pointer(p: TestPeer) -> (u32, i32, i32) fails { WireError } {
+    let at: (u32, i32, i32) = (0, 0, 0)
+    for e in p.log {
+        if e.obj != PEER_POINTER { continue }
+        let r = WireReader.begin(e.frame, 0, 0)?
+        match bwl.proto.wayland.decode_wl_pointer_event(e.opcode, mut r, e.frame, [])? {
+            .Some(.Enter { surface, surface_x, surface_y, .. }) => at = (surface, surface_x.raw, surface_y.raw)
+            .Some(.Motion { surface_x, surface_y, .. }) => at = (at.0, surface_x.raw, surface_y.raw)
+            _ => ()
+        }
+    }
+    at
+}
+
+/// Asserts that the pointer is in `surface` at the whole coordinates `(x, y)`.
+priv fn assert_pointer(p: TestPeer, surface: u32, x: i32, y: i32) fails { WireError } {
+    assert peer_pointer(p)? == (surface, x * 256, y * 256)
+}
+
+/// Clicks at `aim` of `window` and asserts that `hit` gets it: a surface and the point in it.
+priv fn assert_click(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, aim: (i32, i32), hit: (u32, i32, i32))
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
+    let seen: Vec<CompositorEvent> = []
+    let button = bwl.proto.wayland.WL_POINTER_EVT_BUTTON
+    let before = peer_count(p, PEER_POINTER, button)
+    c.inject_pointer_button(window, 1, 272, true, Fixed.from_int(aim.0), Fixed.from_int(aim.1))?
+    c.inject_pointer_button(window, 2, 272, false, Fixed.from_int(aim.0), Fixed.from_int(aim.1))?
+    peer_turn(mut c, mut poller, mut seen)?
+    peer_read(mut p)?
+    assert_pointer(p, hit.0, hit.1, hit.2)?
+    assert peer_count(p, PEER_POINTER, button) == before + 2
+}
+
+/// Creates surface `id` and makes it, through `id + 1`, a sub-surface of `parent` at `(x, y)`.
+priv fn peer_subsurface(p: TestPeer, id: u32, parent: u32, x: i32, y: i32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, id)?
+            bwl.proto.wayland.encode_wl_subcompositor_get_subsurface(mut w, PEER_SUBCOMPOSITOR, id + 1, id, parent)?
+            bwl.proto.wayland.encode_wl_subsurface_set_position(mut w, id + 1, x, y)?
+        }
+    }?
+}
+
+/// Makes `surface`, through the new objects `id` (positioner), `id + 1` (`xdg_surface`) and `id + 2`, a popup of
+/// `above` with its corner at `(x, y)`, and commits without a buffer.
+priv fn peer_popup(p: TestPeer, surface: u32, id: u32, above: u32, x: i32, y: i32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.xdg_shell.encode_xdg_wm_base_create_positioner(mut w, PEER_WM_BASE, id)?
+            bwl.proto.xdg_shell.encode_xdg_positioner_set_size(mut w, id, 60, 50)?
+            bwl.proto.xdg_shell.encode_xdg_positioner_set_anchor_rect(mut w, id, x, y, 1, 1)?
+            bwl.proto.xdg_shell.encode_xdg_positioner_set_anchor(mut w, id, bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_TOP_LEFT)?
+            bwl.proto.xdg_shell.encode_xdg_positioner_set_gravity(mut w, id, bwl.proto.xdg_shell.XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)?
+            bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, id + 1, surface)?
+            bwl.proto.xdg_shell.encode_xdg_surface_get_popup(mut w, id + 1, id + 2, .Some(above), id)?
+            bwl.proto.wayland.encode_wl_surface_commit(mut w, surface)?
+        }
+    }?
+}
+
+/// Creates the `wl_region` `id` from `ops`.
+priv fn peer_region(p: TestPeer, id: u32, ops: Vec<RegionOp>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_compositor_create_region(mut w, PEER_COMPOSITOR, id) }?
+    // Nothing can be sent for a region without operations.
+    if !ops.is_empty() {
+        peer_region_ops(p, id, ops)?
+    }
+}
+
+priv fn peer_region_ops(p: TestPeer, id: u32, ops: Vec<RegionOp>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            for op in ops {
+                let r = op.rect
+                if op.add {
+                    bwl.proto.wayland.encode_wl_region_add(mut w, id, r.x, r.y, r.width, r.height)?
+                } else {
+                    bwl.proto.wayland.encode_wl_region_subtract(mut w, id, r.x, r.y, r.width, r.height)?
+                }
+            }
+        }
+    }?
+}
+
+priv fn peer_set_region(p: TestPeer, surface: u32, id: Option<u32>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_set_input_region(mut w, surface, id) }?
+}
+
+priv fn peer_commit(p: TestPeer, surface: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_commit(mut w, surface) }?
+}
+
+@timeout(ms: 20000)
+test "compositor: clicks pass through what an input region leaves out, from the commit on" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("wl")?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "regions")?
+        peer_buffer(p, c"bwl-comp-region", 30, 200, 150, 0xff0000ff)?
+        peer_buffer(p, c"bwl-comp-region", 32, 200, 150, 0x40ff0000)?
+        peer_buffer(p, c"bwl-comp-region", 34, 60, 50, 0xff00ff00)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        // An overlay over the whole window.
+        peer_subsurface(p, 50, win.surface, 0, 0)?
+        peer_draw(p, 50, 33)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        assert_click(mut c, mut poller, mut p, window, (10, 10), (50, 10, 10))?
+
+        // An empty region, which waits for the overlay's commit and then for its parent's.
+        peer_region(p, 70, [])?
+        peer_set_region(p, 50, .Some(70))?
+        assert_click(mut c, mut poller, mut p, window, (11, 10), (50, 11, 10))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (12, 10), (50, 12, 10))?
+        peer_commit(p, 50)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (13, 10), (50, 13, 10))?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (10, 10), (20, 10, 10))?
+
+        // The surface keeps what the region held when it was set, whatever becomes of the region.
+        let all = test_op(true, 0, 0, 200, 150)
+        peer_region_ops(p, 70, [all])?
+        peer_commit(p, 50)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (11, 10), (20, 11, 10))?
+        peer_region(p, 71, [all, test_op(false, 50, 50, 20, 20), test_op(true, 55, 55, 5, 5)])?
+        peer_set_region(p, 50, .Some(71))?
+        peer_region_ops(p, 71, [test_op(false, 0, 0, 200, 150)])?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_region_destroy(mut w, 71) }?
+        peer_commit(p, 50)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.regions.len() == 1
+        let clicks: Vec<(i32, i32, u32)> = [(49, 50, 50), (50, 50, 20), (69, 69, 20), (70, 70, 50), (57, 57, 50), (60, 60, 20)]
+        for (x, y, hit) in clicks {
+            assert_click(mut c, mut poller, mut p, window, (x, y), (hit, x, y))?
+        }
+
+        // A popup with a hole, above the overlay, which takes nothing for now.
+        peer_region(p, 72, [])?
+        peer_set_region(p, 50, .Some(72))?
+        peer_commit(p, 50)?
+        peer_commit(p, win.surface)?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 60) }?
+        peer_region(p, 73, [test_op(true, 0, 0, 60, 50), test_op(false, 10, 10, 10, 10)])?
+        peer_set_region(p, 60, .Some(73))?
+        peer_popup(p, 60, 61, win.xdg, 100, 90)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, 60, 62, 35)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (105, 95), (60, 5, 5))?
+        assert_click(mut c, mut poller, mut p, window, (112, 102), (20, 112, 102))?
+        assert_click(mut c, mut poller, mut p, window, (120, 110), (60, 20, 20))?
+
+        // The region belongs to the wl_surface, so it outlives the popup.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_popup_destroy(mut w, 63)?
+                bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, 62)?
+                bwl.proto.wayland.encode_wl_surface_attach(mut w, 60, .None, 0, 0)?
+                bwl.proto.wayland.encode_wl_surface_commit(mut w, 60)?
+            }
+        }?
+        peer_popup(p, 60, 64, win.xdg, 100, 90)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, 60, 65, 35)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (105, 95), (60, 5, 5))?
+        assert_click(mut c, mut poller, mut p, window, (112, 102), (20, 112, 102))?
+
+        // Without a region the overlay takes everything again.
+        peer_set_region(p, 50, .None)?
+        peer_commit(p, 50)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert_click(mut c, mut poller, mut p, window, (112, 102), (50, 112, 102))?
+
+        // A region stops growing, and only the client's regions may be named.
+        let many = Vec.with_capacity<RegionOp>(MAX_REGION_OPS + 9)
+        for _ in 0..MAX_REGION_OPS + 9 { many.push(all) }
+        peer_region(p, 74, many)?
+        for _ in 0..4 { peer_turn(mut c, mut poller, mut seen)? }
+        assert c.regions.values_view().any({ rec => rec.ops.len() == MAX_REGION_OPS })
+        peer_read(mut p)?
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+        peer_set_region(p, 50, .Some(PEER_SHM))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert_peer_error(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+        assert c.regions.is_empty()
+    }
+}
+
+/// Moves the pointer and lets the client see it.
+priv fn drag_to(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, x: i32, y: i32)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
+    let seen: Vec<CompositorEvent> = []
+    c.inject_pointer_move(window, 1, Fixed.from_int(x), Fixed.from_int(y))?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+}
+
+/// Presses or releases a button and lets the client see it.
+priv fn press_at(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, button: u32, pressed: bool, x: i32, y: i32)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys }
+    fails { std.sys.IoError, std.os.Errno, WireError, CompositorError, std.NotFound } {
+    let seen: Vec<CompositorEvent> = []
+    c.inject_pointer_button(window, 1, button, pressed, Fixed.from_int(x), Fixed.from_int(y))?
+    peer_turn(mut c, mut poller, mut seen)?
+    peer_read(mut p)?
+    assert peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_BUTTON, 2)? == button
+    assert (peer_arg(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_BUTTON, 3)? == 1) == pressed
+}
+
+@timeout(ms: 20000)
+test "compositor: a held button keeps the pointer on its surface until every button is up or the surface goes" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("wl")?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "grab")?
+        peer_buffer(p, c"bwl-comp-grab", 30, 200, 150, 0xff0000ff)?
+        peer_buffer(p, c"bwl-comp-grab", 32, 60, 50, 0xffff0000)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_subsurface(p, 50, win.surface, 120, 70)?
+        peer_draw(p, 50, 33)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        let (enter, leave) = (bwl.proto.wayland.WL_POINTER_EVT_ENTER, bwl.proto.wayland.WL_POINTER_EVT_LEAVE)
+
+        // From the window over the sub-surface and out on both sides, scrolling and pressing another button.
+        press_at(mut c, mut poller, mut p, window, 272, true, 10, 10)?
+        let path_out: Vec<(i32, i32)> = [(130, 80), (-50, -20), (500, 400)]
+        for (x, y) in path_out {
+            drag_to(mut c, mut poller, mut p, window, x, y)?
+            assert_pointer(p, 20, x, y)?
+        }
+        assert peer_count(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_MOTION) == 3
+        c.inject_pointer_scroll(window, 1, Fixed.from_int(0), Fixed.from_int(15), Fixed.from_int(131), Fixed.from_int(81))?
+        press_at(mut c, mut poller, mut p, window, 273, true, 131, 81)?
+        assert peer_count(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_AXIS) == 1
+        press_at(mut c, mut poller, mut p, window, 272, false, 132, 81)?
+        drag_to(mut c, mut poller, mut p, window, 140, 80)?
+        assert_pointer(p, 20, 140, 80)?
+        press_at(mut c, mut poller, mut p, window, 273, false, -5, -6)?
+        assert_pointer(p, 20, -5, -6)?
+        assert peer_count(p, PEER_POINTER, enter) == 1 && peer_count(p, PEER_POINTER, leave) == 0
+        assert c.grabs.is_empty()
+        drag_to(mut c, mut poller, mut p, window, 130, 80)?
+        assert_pointer(p, 50, 10, 10)?
+        assert peer_count(p, PEER_POINTER, enter) == 2 && peer_count(p, PEER_POINTER, leave) == 1
+
+        // From the sub-surface, which moves meanwhile.
+        press_at(mut c, mut poller, mut p, window, 272, true, 130, 80)?
+        drag_to(mut c, mut poller, mut p, window, 10, 10)?
+        assert_pointer(p, 50, -110, -60)?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_subsurface_set_position(mut w, 51, 100, 70) }?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        drag_to(mut c, mut poller, mut p, window, 11, 10)?
+        assert_pointer(p, 50, -89, -60)?
+
+        // Unmapped by its parent's commit, it lets go.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_attach(mut w, 50, .None, 0, 0) }?
+        peer_commit(p, 50)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.grabs.len() == 1
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.grabs.is_empty()
+        drag_to(mut c, mut poller, mut p, window, 130, 80)?
+        assert_pointer(p, 20, 130, 80)?
+        press_at(mut c, mut poller, mut p, window, 272, false, 130, 80)?
+
+        // So it does when destroyed.
+        peer_draw(p, 50, 33)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        press_at(mut c, mut poller, mut p, window, 272, true, 130, 80)?
+        assert_pointer(p, 50, 30, 10)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_subsurface_destroy(mut w, 51)?
+                bwl.proto.wayland.encode_wl_surface_destroy(mut w, 50)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.grabs.is_empty()
+        drag_to(mut c, mut poller, mut p, window, 131, 80)?
+        assert_pointer(p, 20, 131, 80)?
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+
+        // A client that leaves mid-drag takes its grab along.
+        press_at(mut c, mut poller, mut p, window, 272, true, 10, 10)?
+        assert c.grabs.len() == 1
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.grabs.is_empty() && c.recs.is_empty()
+        assert offset_from(Fixed { raw: std.i32.MIN }, std.i32.MAX).raw == std.i32.MIN
+        assert offset_from(Fixed { raw: std.i32.MAX }, std.i32.MIN).raw == std.i32.MAX
+    }
+}
+
 @timeout(ms: 20000)
 test "compositor: a buffer destroyed on screen stays capturable, and a hidden window can be shown again" {
     provide {

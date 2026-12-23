@@ -93,6 +93,32 @@ priv struct PositionerRec {
     state: XdgPositionerState
 }
 
+/// A `wl_region` and its owner. Surfaces hold copies of `ops`.
+priv struct RegionRec {
+    client: ClientId
+    ops: Vec<RegionOp>
+}
+
+/// The surface that gets all pointer input of the window `root` until the held buttons are up again.
+priv struct PointerGrab {
+    root: SurfaceId
+    target: SurfaceId
+    target_obj: u32
+    client_id: u64
+    /// Never empty.
+    pressed_buttons: Vec<u32>
+}
+
+/// Where pointer input goes: a surface, and a point in its own coordinates.
+@derive(Copy)
+priv struct PointerAim {
+    client_id: u64
+    target: SurfaceId
+    target_obj: u32
+    x: Fixed
+    y: Fixed
+}
+
 priv struct SourceRec {
     client: ClientId
     mime_types: Vec<str>
@@ -167,11 +193,14 @@ pub linear struct Compositor {
     /// Buffers without a `wl_buffer` whose pixels a surface still uses.
     priv zombies: Vec<u64>
     priv positioners: Map<u64, PositionerRec>
+    priv regions: Map<u64, RegionRec>
+    /// Running pointer grabs by the `SurfaceId` of their window. Each one's surface is shown in it.
+    priv grabs: Map<u64, PointerGrab>
     priv sources: Map<u64, SourceRec>
     priv outputs: Vec<OutputRec>
     priv transfers: Vec<Transfer>
     priv next_transfer: u64
-    /// Tags slots, positioners and data sources.
+    /// Tags slots, positioners, regions and data sources.
     priv next_tag: u64
     /// Changes with the selection, so that an offer of an earlier one yields nothing.
     priv selection_gen: u64
@@ -203,6 +232,8 @@ pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.
         buffers: Map.new(),
         zombies: [],
         positioners: Map.new(),
+        regions: Map.new(),
+        grabs: Map.new(),
         sources: Map.new(),
         outputs: [],
         transfers: [],
@@ -415,30 +446,34 @@ pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: 
 }
 
 /// Moves the pointer to `(sx, sy)`, seen from the top-left corner of `surface`. The topmost popup or
-/// sub-surface of its window there gets the event, in its own coordinates.
+/// sub-surface of its window there whose input region holds the point gets the event, in its own coordinates.
+///
+/// While a button pressed in this window is held, the surface it was pressed on gets everything instead,
+/// even beyond its edges.
 pub fn Compositor.inject_pointer_move(mut c: Compositor, surface: SurfaceId, time_ms: u32, sx: Fixed, sy: Fixed)
     needs { SocketIo } fails { CompositorError } {
-    let (client, target, obj, x, y) = c.resolve_pointer_target(surface, sx, sy)?
+    let aim = c.aim_pointer(surface, sx, sy)?
     let actions: Vec<SeatAction> = []
-    c.seat.send_pointer_move(client, target.raw, obj, time_ms, x, y, mut actions)
+    c.seat.send_pointer_move(aim.client_id, aim.target.raw, aim.target_obj, time_ms, aim.x, aim.y, mut actions)
     c.send_actions(actions)
 }
 
 /// Presses or releases an evdev button at `(sx, sy)`, aimed as [[Compositor.inject_pointer_move]] does.
 pub fn Compositor.inject_pointer_button(mut c: Compositor, surface: SurfaceId, time_ms: u32, button: u32, pressed: bool, sx: Fixed, sy: Fixed)
     needs { SocketIo } fails { CompositorError } {
-    let (client, target, obj, x, y) = c.resolve_pointer_target(surface, sx, sy)?
+    let aim = c.aim_pointer(surface, sx, sy)?
+    c.track_grab(surface, aim, button, pressed)
     let actions: Vec<SeatAction> = []
-    c.seat.send_pointer_button(client, target.raw, obj, time_ms, button, pressed, x, y, mut actions)
+    c.seat.send_pointer_button(aim.client_id, aim.target.raw, aim.target_obj, time_ms, button, pressed, aim.x, aim.y, mut actions)
     c.send_actions(actions)
 }
 
 /// Scrolls by `(dx, dy)` at `(sx, sy)`, aimed as [[Compositor.inject_pointer_move]] does.
 pub fn Compositor.inject_pointer_scroll(mut c: Compositor, surface: SurfaceId, time_ms: u32, dx: Fixed, dy: Fixed, sx: Fixed, sy: Fixed)
     needs { SocketIo } fails { CompositorError } {
-    let (client, target, obj, x, y) = c.resolve_pointer_target(surface, sx, sy)?
+    let aim = c.aim_pointer(surface, sx, sy)?
     let actions: Vec<SeatAction> = []
-    c.seat.send_pointer_scroll(client, target.raw, obj, time_ms, dx, dy, x, y, mut actions)
+    c.seat.send_pointer_scroll(aim.client_id, aim.target.raw, aim.target_obj, time_ms, dx, dy, aim.x, aim.y, mut actions)
     c.send_actions(actions)
 }
 
@@ -650,7 +685,7 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .Display(q) => c.on_display(at, q)?
         .Registry(.Bind { name, id }) => c.bind_global(at, name, id)?
         .Compositor(q) => c.on_compositor(at, q)?
-        .Region(q) => if q is .Destroy { c.drop_object(at) }
+        .Region(q) => c.on_region(at, q)
         .Subcompositor(q) => c.on_subcompositor(at, q)?
         .Subsurface(q) => c.on_subsurface(at, q, mut out)?
         .Shm(q) => c.on_shm(at, q)?
@@ -855,9 +890,44 @@ priv fn Compositor.on_compositor(mut c: Compositor, at: Target, q: bwl.proto.way
             c.slots.insert(slot, surface.raw)
             c.put_rec(SurfaceRec { client: at.client, surface, slot, surface_obj: id })
         }
-        // Regions only guide redrawing and input routing, which this compositor does not do.
-        .CreateRegion(id) => c.add_object(at.client, id, bwl.proto.wayland.WL_REGION_INTERFACE, at.version, 0)?
+        .CreateRegion(id) => {
+            let tag = c.take_tag()
+            c.add_object(at.client, id, bwl.proto.wayland.WL_REGION_INTERFACE, at.version, tag)?
+            c.regions.insert(tag, RegionRec { client: at.client, ops: [] })
+        }
         .Release => fail bad_method(at)
+    }
+}
+
+priv fn Compositor.on_region(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlRegionRequest) {
+    match q {
+        .Destroy => {
+            c.regions.remove(at.tag)
+            c.drop_object(at)
+        }
+        .Add { x, y, width, height } => c.extend_region(at.tag, RegionOp { add: true, rect: Rect { x, y, width, height } })
+        .Subtract { x, y, width, height } => c.extend_region(at.tag, RegionOp { add: false, rect: Rect { x, y, width, height } })
+    }
+}
+
+/// Appends `op` to a region. One that is full stays as it is.
+priv fn Compositor.extend_region(mut c: Compositor, tag: u64, op: RegionOp) {
+    if c.regions.remove(tag) is .Some(found) {
+        let rec = found
+        if rec.ops.len() < MAX_REGION_OPS {
+            rec.ops.push(op)
+        }
+        c.regions.insert(tag, move rec)
+    }
+}
+
+/// What the `wl_region` an argument names holds now; no region means everywhere.
+priv fn Compositor.region_arg(c: Compositor, client: ClientId, named: Option<u32>) -> InputRegion fails { Fault } {
+    let .Some(id) = named else { return .Infinite }
+    let tag = c.tag_of(client, id, bwl.proto.wayland.WL_REGION_INTERFACE)?
+    match c.regions.get_view(tag) {
+        .Some(rec) => .Ops(rec.ops.clone())
+        .None => fail bad_object(id)
     }
 }
 
@@ -1016,7 +1086,12 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
                 fail fault(at.object, bwl.proto.wayland.WL_SURFACE_ERROR_INVALID_TRANSFORM, "invalid transform $transform")
             }
         }
-        .SetOpaqueRegion(_) | .SetInputRegion(_) | .Offset { .. } => ()
+        .SetInputRegion(named) => {
+            let wanted = c.region_arg(at.client, named)?
+            c.check(rec, try c.surfaces.set_input_region(surface, wanted))?
+        }
+        // The opaque region only guides redrawing, which this compositor does not optimise.
+        .SetOpaqueRegion(_) | .Offset { .. } => ()
         .GetRelease(_) => fail bad_method(at)
     }
 }
@@ -1051,6 +1126,7 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
         c.put_rec(rec)
     }
     c.release_buffers(outcome.released_buffers)
+    c.drop_dead_grabs()
     if outcome.needs_initial_configure {
         c.send_configure(surface, true)
     }
@@ -1310,6 +1386,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
     released.append_move(c.surfaces.take_orphaned_buffers())
     c.recs.remove(surface.raw)
     c.frame_times.remove(surface.raw)
+    c.drop_dead_grabs()
     c.release_buffers(released)
     for callback in callbacks {
         c.finish_callback(rec.client, callback, c.now_ms)
@@ -1325,14 +1402,30 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
 }
 
 /// Takes the role object from `rec`, so that the client may assign the role anew. [[SurfaceTable]] gives a
-/// surface a role only once, so the `wl_surface` continues as a new, empty surface.
+/// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input region is the
+/// `wl_surface`'s own state and stays.
 priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs } {
-    c.retire_surface(rec.surface, mut out)
     let surface = c.surfaces.create_surface(rec.client.raw, rec.surface_obj)
+    copy_input_region(mut c.surfaces, rec.surface, surface)
+    c.retire_surface(rec.surface, mut out)
     let fresh = SurfaceRec { surface, role_obj: 0, announced: false, damage_seq: 0, ..rec }
     c.slots.insert(rec.slot, surface.raw)
     c.put_rec(fresh)
     fresh
+}
+
+/// Gives `to` the input region of `from`: the committed one, counting a commit that waits for a parent, and
+/// the pending one. Like [[move_popup]], this reaches into the table's state.
+priv fn copy_input_region(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) {
+    let .Some(old) = surface_find(t, from) else { return }
+    let .Some(new) = surface_find(t, to) else { return }
+    let current = t.surfaces[old].input_region.clone()
+    if t.surfaces[old].cached is .Some(change) && change.input_region is .Some(waiting) {
+        current = waiting.clone()
+    }
+    let pending = t.surfaces[old].pending_input_region.clone()
+    t.surfaces[new].input_region = move current
+    t.surfaces[new].pending_input_region = move pending
 }
 
 priv fn Compositor.on_subcompositor(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSubcompositorRequest) fails { Fault } {
@@ -1887,9 +1980,59 @@ priv fn Compositor.input_target(c: Compositor, surface: SurfaceId) -> (u64, u32)
     (state.client_id, state.wl_surface_obj)
 }
 
-/// The client, surface and `wl_surface` under `(wx, wy)` of `root`, and that point in the surface's own
-/// coordinates: the topmost popup or sub-surface there, else `root` itself, even beyond its edges.
-priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> (u64, SurfaceId, u32, Fixed, Fixed)
+/// Where pointer input at `(wx, wy)` of `root` goes: to the surface that holds the grab, else to the one there.
+priv fn Compositor.aim_pointer(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> PointerAim fails { CompositorError } {
+    match c.grab_aim(root, wx, wy) {
+        .Some(aim) => aim
+        .None => c.resolve_pointer_target(root, wx, wy)?
+    }
+}
+
+/// The holder of `root`'s grab with `(wx, wy)` in its coordinates, which may lie beyond its edges.
+priv fn Compositor.grab_aim(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> Option<PointerAim> {
+    let .Some(grab) = c.grabs.get_view(root.raw) else { return .None }
+    let (client_id, target, target_obj) = (grab.client_id, grab.target, grab.target_obj)
+    for layer in c.surfaces.collect_window_layers(root) {
+        if layer.surface == target {
+            return .Some(PointerAim { client_id, target, target_obj, x: offset_from(wx, layer.x), y: offset_from(wy, layer.y) })
+        }
+    }
+    .None
+}
+
+/// Notes a button going down or up at `aim`: the first one down starts `root`'s grab, the last one up ends it.
+priv fn Compositor.track_grab(mut c: Compositor, root: SurfaceId, aim: PointerAim, button: u32, pressed: bool) {
+    let held: Vec<u32> = match c.grabs.remove(root.raw) {
+        .Some(grab) => grab.pressed_buttons.clone()
+        .None => []
+    }
+    held.retain { b => b != button }
+    if pressed {
+        held.push(button)
+    }
+    if !held.is_empty() {
+        c.grabs.insert(root.raw, PointerGrab {
+            root, target: aim.target, target_obj: aim.target_obj, client_id: aim.client_id, pressed_buttons: move held,
+        })
+    }
+}
+
+/// Ends the grabs whose surface is no longer shown in its window.
+priv fn Compositor.drop_dead_grabs(mut c: Compositor) {
+    let dead: Vec<u64> = []
+    for grab in c.grabs.values_view() {
+        if !c.surfaces.collect_window_layers(grab.root).any({ layer => layer.surface == grab.target }) {
+            dead.push(grab.root.raw)
+        }
+    }
+    for root in dead {
+        c.grabs.remove(root)
+    }
+}
+
+/// The topmost popup or sub-surface under `(wx, wy)` of `root` whose input region holds that point, else
+/// `root` itself, even beyond its edges and its input region.
+priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fixed, wy: Fixed) -> PointerAim
     fails { CompositorError } {
     let (root_client, root_obj) = c.input_target(root)?
     let layers = c.surfaces.collect_window_layers(root)
@@ -1900,10 +2043,21 @@ priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fi
         let x = offset_within(wx, layer.x, buffer.width, rec.scale)
         let y = offset_within(wy, layer.y, buffer.height, rec.scale)
         if x is .Some(sx) && y is .Some(sy) {
-            return (rec.client.raw, layer.surface, rec.surface_obj, sx, sy)
+            let accepts = match c.surfaces.get_view(layer.surface) {
+                .Some(state) => state.input_region.contains(sx, sy)
+                .None => false
+            }
+            if accepts {
+                return PointerAim { client_id: rec.client.raw, target: layer.surface, target_obj: rec.surface_obj, x: sx, y: sy }
+            }
         }
     }
-    (root_client, root, root_obj, wx, wy)
+    PointerAim { client_id: root_client, target: root, target_obj: root_obj, x: wx, y: wy }
+}
+
+/// `at` seen from `start`, clamped, since the client chooses `start`.
+priv fn offset_from(at: Fixed, start: i32) -> Fixed {
+    Fixed { raw: surface_clamp_i32(at.raw.to_i64() - start.to_i64() * 256) }
 }
 
 /// How far `at` lies into the extent that starts at `start` and is `pixels` buffer pixels long, or
@@ -2010,6 +2164,7 @@ priv fn Compositor.send_offer(mut c: Compositor, client: ClientId, device: u32, 
 priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
     needs { std.sys.Poll, SocketIo, std.sys.Fs } {
     let owned = [rec for rec in c.recs.values_view() if rec.client == client]
+    c.grabs.retain { _, grab => grab.client_id != client.raw }
     // All windows first, so that taking one apart reports no damage.
     for rec in owned {
         if rec.announced {
@@ -2034,6 +2189,7 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
         let _ = (try c.shm.destroy_pool(PoolId { raw })).ok()
     }
     c.positioners.retain { _, rec => rec.client != client }
+    c.regions.retain { _, rec => rec.client != client }
     c.sources.retain { _, rec => rec.client != client }
     c.outputs.retain({ o => o.client != client })
     for t in c.transfers {

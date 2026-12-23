@@ -26,6 +26,48 @@ pub struct Rect {
     pub height: i32
 }
 
+/// One `wl_region` operation (`add` or `subtract`), applied in order.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct RegionOp {
+    pub add: bool
+    pub rect: Rect
+}
+
+/// Double-buffered input region of a `wl_surface`.
+/// `.Infinite` (default, or `set_input_region(null)`) accepts pointer events across the entire
+/// surface; `.Ops(ops)` accepts `(sx, sy)` iff the last matching rectangle in `ops` has `add == true`.
+@derive(std.Eq, std.Hash, std.Show)
+pub enum InputRegion {
+    Infinite
+    Ops(Vec<RegionOp>)
+}
+
+/// Maximum operations retained per `wl_region` to bound client-controlled memory.
+pub const MAX_REGION_OPS: u64 = 1024
+
+/// Whether the region accepts input at `(sx, sy)`, in surface coordinates.
+pub fn InputRegion.contains(r: InputRegion, sx: Fixed, sy: Fixed) -> bool {
+    match r {
+        .Infinite => true
+        .Ops(ops) => {
+            let inside = false
+            for op in ops {
+                if region_spans(op.rect.x, op.rect.width, sx) && region_spans(op.rect.y, op.rect.height, sy) {
+                    inside = op.add
+                }
+            }
+            inside
+        }
+    }
+}
+
+/// Whether `at` lies in the half-open extent of `length` from `start`. In 64 bits, since both are the client's.
+priv fn region_spans(start: i32, length: i32, at: Fixed) -> bool {
+    let from = start.to_i64() * 256
+    let offset = at.raw.to_i64() - from
+    offset >= 0 && offset < length.to_i64() * 256
+}
+
 /// What a surface is for. Once assigned, a role stays until the surface is destroyed.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum SurfaceRole {
@@ -139,6 +181,7 @@ priv struct SurfaceChange {
     damage: Vec<Rect>
     frame_callbacks: Vec<u32>
     window_geometry: Option<Rect>
+    input_region: Option<InputRegion>
     below: Vec<SubsurfacePlacement>
     above: Vec<SubsurfacePlacement>
 }
@@ -157,6 +200,7 @@ pub struct SurfaceState {
     pub pending_damage: Vec<Rect> = []
     pub pending_frame_callbacks: Vec<u32> = []
     pub pending_window_geometry: Option<Rect> = .None
+    pub pending_input_region: Option<InputRegion> = .None
     pub committed_buffer: Option<BufferRef> = .None
     /// Grows by one with every applied commit that changed what this surface shows.
     pub damage_seq: u64 = 0
@@ -164,6 +208,7 @@ pub struct SurfaceState {
     pub last_damage: Vec<Rect> = []
     pub frame_callbacks: Vec<u32> = []
     pub window_geometry: Option<Rect> = .None
+    pub input_region: InputRegion = .Infinite
     pub subsurfaces_below: Vec<SurfaceId> = []
     pub subsurfaces_above: Vec<SurfaceId> = []
     /// The stacking the next commit applies.
@@ -331,6 +376,12 @@ pub fn SurfaceTable.damage(mut t: SurfaceTable, id: SurfaceId, rect: Rect) fails
 pub fn SurfaceTable.add_frame_callback(mut t: SurfaceTable, id: SurfaceId, callback_obj: u32) fails { SurfaceError } {
     let at = t.index_of(id)?
     t.surfaces[at].pending_frame_callbacks.push(callback_obj)
+}
+
+/// Sets where the surface takes pointer input, from the next commit on.
+pub fn SurfaceTable.set_input_region(mut t: SurfaceTable, id: SurfaceId, area: InputRegion) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    t.surfaces[at].pending_input_region = .Some(area.clone())
 }
 
 /// Makes the surface an `xdg_surface`, which must not have a role or a buffer yet.
@@ -726,6 +777,7 @@ priv fn SurfaceTable.take_pending(mut t: SurfaceTable, at: u64) -> SurfaceChange
         damage: std.mem.replace(mut t.surfaces[at].pending_damage, []),
         frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
         window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
+        input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
         below: move below,
         above: move above,
     }
@@ -825,6 +877,9 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
     if change.window_geometry.is_some() {
         s.window_geometry = change.window_geometry
     }
+    if change.input_region is .Some(area) {
+        s.input_region = area.clone()
+    }
     surface_set_mapped(mut s, buffer.is_some())
     out.frame_callbacks.append_copy(change.frame_callbacks)
     s.frame_callbacks.append_copy(change.frame_callbacks)
@@ -843,6 +898,9 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
     }
     if second.window_geometry.is_some() {
         merged.window_geometry = second.window_geometry
+    }
+    if second.input_region.is_some() {
+        merged.input_region = second.input_region.clone()
     }
     merged.damage.append_copy(second.damage)
     merged.frame_callbacks.append_copy(second.frame_callbacks)
