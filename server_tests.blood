@@ -1,0 +1,786 @@
+/// Tests for the object registry, the connection buffers and the server: over a mock socket layer
+/// under `std.sys.Poll.Test`, then over real `AF_UNIX` sockets.
+namespace bwl
+
+/// One scripted `recv_scm` result for a mock socket.
+priv struct MockChunk {
+    fd: i32
+    bytes: Vec<u8>
+    fds: Vec<i32>
+}
+
+/// The scripted sockets behind [[MockSocketIo]] and a record of what was done to them.
+priv struct MockIo {
+    accepts: Vec<i32> = []
+    /// Fails the next `accept` that finds no connection.
+    accept_errno: Option<i32> = .None
+    rx: Vec<MockChunk> = []
+    /// Sockets whose peer is gone.
+    ended: Vec<i32> = []
+    tx: Vec<MockChunk> = []
+    /// Most bytes one send takes.
+    max_send: u64 = 65536
+    /// Bytes all sends together may still take before the sockets are full.
+    room: u64 = 16777216
+    /// Sends still to refuse whatever the room.
+    refuse_sends: u64 = 0
+    closed: Vec<i32> = []
+}
+
+priv const MOCK_LISTENER: i32 = 3
+
+priv layer MockSocketIo(io: std.sync.Shared<std.sync.Mutex<MockIo>>): SocketIo {
+    fn listen(_path: str, _backlog: i32) -> i32 { MOCK_LISTENER }
+    fn accept(_listener: i32) -> Option<i32> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(io) { mut st =>
+            if st.accepts.try_remove(0) is .Some(fd) {
+                .Some(fd)
+            } else if st.accept_errno is .Some(code) {
+                st.accept_errno = .None
+                fail std.sys.io_of(code, "")
+            } else {
+                .None
+            }
+        }
+    }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep {
+        let found = std.sync.Shared.with_mutex(io) { mut st =>
+            match st.rx.find_index({ c => c.fd == fd }) {
+                .Some(at) => st.rx.try_remove(at)
+                .None => Option<MockChunk>.None
+            }
+        }
+        let .Some(chunk) = found else {
+            let ended = std.sync.Shared.with_mutex(io) { mut st => st.ended.contains(fd) }
+            return if ended { .Eof } else { .WouldBlock }
+        }
+        for i in 0..chunk.bytes.len() {
+            buf[i] = chunk.bytes[i]
+        }
+        for i in 0..chunk.fds.len() {
+            fds[i] = chunk.fds[i]
+        }
+        .Data { bytes: chunk.bytes.len(), fds: chunk.fds.len() }
+    }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(io) { mut st =>
+            if data.len() == 0 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "empty send")
+            }
+            if st.ended.contains(fd) {
+                fail std.sys.io(std.sys.IoKind.BrokenPipe, "")
+            }
+            let n = std.num.min(std.num.min(data.len(), st.max_send), st.room)
+            if n == 0 || st.refuse_sends > 0 {
+                st.refuse_sends = st.refuse_sends.saturating_sub(1)
+                .WouldBlock
+            } else {
+                st.room -= n
+                st.tx.push(MockChunk { fd, bytes: to_vec(data[..n]), fds: to_fds(fds) })
+                .Sent(n)
+            }
+        }
+    }
+    fn close_fd(fd: i32) {
+        std.sync.Shared.with_mutex(io) { mut st => st.closed.push(fd) }
+    }
+}
+
+priv fn to_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    out
+}
+
+priv fn to_fds(fds: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for fd in fds {
+        out.push(fd)
+    }
+    out
+}
+
+priv fn mock_new() -> std.sync.Shared<std.sync.Mutex<MockIo>> {
+    std.sync.Shared.new_mutex(MockIo {})
+}
+
+/// How often `fd` was closed.
+priv fn closes_of(io: std.sync.Shared<std.sync.Mutex<MockIo>>, fd: i32) -> u64 {
+    std.sync.Shared.with_mutex(io) { mut st => st.closed.count({ c => c == fd }) }
+}
+
+/// Every byte sent on `fd`.
+priv fn sent_on(io: std.sync.Shared<std.sync.Mutex<MockIo>>, fd: i32) -> Vec<u8> {
+    std.sync.Shared.with_mutex(io) { mut st =>
+        let out: Vec<u8> = []
+        for c in st.tx {
+            if c.fd == fd {
+                out.push_bytes(c.bytes)
+            }
+        }
+        out
+    }
+}
+
+/// A message with one `uint` argument.
+priv fn uint_msg(object_id: u32, opcode: u16, arg: u32) -> Vec<u8> fails { WireError } {
+    let w = WireWriter.new()
+    w.begin_msg(object_id, opcode)
+    w.put_u32(arg)
+    w.finish_msg()?
+    to_vec(w.bytes)
+}
+
+/// Asserts `data` is exactly one `wl_display.error` with these arguments.
+priv fn assert_display_error(data: [u8], object_id: u32, code: u32, message: str) fails { WireError } {
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == WL_DISPLAY_ID && r.header.opcode == 0
+    assert r.read_u32(data)? == object_id
+    assert r.read_u32(data)? == code
+    assert r.read_str(data)? == message
+    r.finish()?
+    assert r.end_offset() == data.len()
+}
+
+priv fn entry(interface: str) -> ObjectEntry {
+    ObjectEntry { interface: interface.clone(), version: 1, tag: 7 }
+}
+
+test "object map: wl_display is preallocated and can't be destroyed" {
+    provide { std.sys.Random.Live } {
+        let m = ObjectMap.new()?
+        assert m.len() == 1
+        assert m.contains(WL_DISPLAY_ID)
+        let .Some(display) = m.get_view(WL_DISPLAY_ID) else { fail ObjectMapError.NotFound }
+        assert display.interface == "wl_display" && display.version == 1
+        assert (try m.remove(WL_DISPLAY_ID)).err() == .Some(ObjectMapError.CannotDestroyDisplay)
+        assert (try m.insert_client(WL_DISPLAY_ID, entry("wl_display"))).err() == .Some(ObjectMapError.AlreadyAllocated)
+        assert m.contains(WL_DISPLAY_ID)
+    }
+}
+
+test "object map: client IDs are bounded, unique and reusable after removal" {
+    let m = ObjectMap.with_key(std.crypto.SipKey.from_bytes([7; 16]))
+    m.insert_client(2, entry("wl_registry"))?
+    m.insert_client(CLIENT_ID_MAX, entry("wl_callback"))?
+    for id in [0u32, SERVER_ID_MIN, SERVER_ID_MAX] {
+        assert (try m.insert_client(id, entry("wl_callback"))).err() == .Some(ObjectMapError.InvalidId)
+        assert !ObjectMap.is_client_id(id)
+    }
+    assert (try m.insert_client(2, entry("wl_shm"))).err() == .Some(ObjectMapError.AlreadyAllocated)
+    assert ObjectMap.is_client_id(2) && ObjectMap.is_client_id(CLIENT_ID_MAX)
+    assert m.len() == 3
+
+    assert m.remove(2)? == entry("wl_registry")
+    assert !m.contains(2) && m.get_view(2) is .None
+    assert (try m.remove(2)).err() == .Some(ObjectMapError.NotFound)
+    m.insert_client(2, entry("wl_shm"))?
+    assert m.remove(2)?.interface == "wl_shm"
+}
+
+test "object map: server IDs are dense from 0xFF000000 until they run out" {
+    let m = ObjectMap.with_key(std.crypto.SipKey.from_bytes([7; 16]))
+    assert m.alloc_server(entry("wl_data_offer"))? == 0xFF00_0000u32
+    assert m.alloc_server(entry("wl_data_offer"))? == 0xFF00_0001u32
+    let _ = m.remove(0xFF00_0000u32)?
+    m.next_server_id = SERVER_ID_MAX
+    assert m.alloc_server(entry("wl_data_offer"))? == SERVER_ID_MAX
+    assert (try m.alloc_server(entry("wl_data_offer"))).err() == .Some(ObjectMapError.ServerIdsExhausted)
+    assert m.len() == 3
+}
+
+test "conn buffer: messages reassemble from one byte at a time" {
+    let stream: Vec<u8> = []
+    for i in 0..3u32 {
+        stream.push_bytes(uint_msg(i + 1, i.to_u16(), 100 + i)?)
+    }
+    let c = ConnBuf.new()
+    let seen: u32 = 0
+    for i in 0..stream.len() {
+        c.push_rx([stream[i]], [])
+        if c.peek_frame()? is .Some(header) {
+            assert (i + 1) % 12 == 0
+            assert header == WireHeader { object_id: seen + 1, opcode: seen.to_u16(), size: 12 }
+            let data = c.rx_bytes_view()
+            let r = WireReader.begin(data, 0, 0)?
+            assert r.read_u32(data)? == 100 + seen
+            c.consume_rx(r.end_offset(), 0)
+            seen += 1
+        }
+    }
+    assert seen == 3 && c.rx_bytes_view().len() == 0
+}
+
+test "conn buffer: several messages in one chunk consume in order with their descriptors" {
+    let c = ConnBuf.new()
+    let stream = uint_msg(5, 0, 1)?
+    stream.push_bytes(uint_msg(6, 0, 2)?)
+    c.push_rx(stream, [40, 41, 42])
+    assert (c.peek_frame()? ?? WireHeader { object_id: 0, opcode: 0, size: 0 }).object_id == 5
+    c.consume_rx(12, 2)
+    assert c.rx_fds_view().len() == 1 && c.rx_fds_view()[0] == 42
+    c.push_rx([], [43])
+    assert (c.peek_frame()? ?? WireHeader { object_id: 0, opcode: 0, size: 0 }).object_id == 6
+    c.consume_rx(12, 1)
+    let left = c.drain_unclaimed_fds()
+    assert left == [43]
+    assert c.drain_unclaimed_fds().is_empty()
+}
+
+test "conn buffer: a malformed header fails instead of waiting" {
+    let c = ConnBuf.new()
+    c.push_rx([1, 0, 0, 0, 0, 0, 7, 0], [])
+    assert (try c.peek_frame()).err() == .Some(WireError.InvalidHeaderSize { size: 7 })
+}
+
+test "conn buffer: descriptors go once, with their own frame's first byte, under partial writes" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { MockSocketIo(io) } {
+        std.sync.Shared.with_mutex(io) { mut st =>
+            st.max_send = 5
+            st.room = 22
+        }
+        let c = ConnBuf.new()
+        c.queue_tx(uint_msg(1, 0, 1)?, [50])
+        let w = WireWriter.new()
+        w.begin_msg(2, 0)
+        w.put_u32(2)
+        w.put_fd(51)
+        w.put_fd(52)
+        w.finish_msg()?
+        c.queue_writer(mut w)
+        assert w.bytes.is_empty() && w.fds.is_empty()
+        c.queue_tx(uint_msg(3, 0, 3)?, [53])
+
+        // 12 bytes of frame 1, then 10 of frame 2's 12 before the socket fills.
+        c.flush(9)?
+        assert c.has_pending_tx() && c.pending_tx_bytes() == 14 && c.pending_tx_fds() == 1
+        c.flush(9)?
+        std.sync.Shared.with_mutex(io) { mut st =>
+            assert st.tx.len() == 5
+            assert st.tx[0].fds == [50]
+            assert st.tx[1].fds.is_empty() && st.tx[2].fds.is_empty()
+            assert st.tx[3].fds == [51, 52]
+            assert st.tx[4].fds.is_empty()
+            assert st.closed == [50, 51, 52]
+            st.room = 1
+        }
+        c.flush(9)?
+        std.sync.Shared.with_mutex(io) { mut st => st.room = 100 }
+        c.flush(9)?
+        assert !c.has_pending_tx() && c.pending_tx_fds() == 0
+        std.sync.Shared.with_mutex(io) { mut st =>
+            let total: u64 = 0
+            for chunk in st.tx {
+                // The third frame starts at byte 24, and only the chunk there carries its descriptor.
+                assert (chunk.fds == [53]) == (total == 24)
+                total += chunk.bytes.len()
+            }
+            assert total == 36
+            assert st.closed == [50, 51, 52, 53]
+        }
+        assert c.drain_unclaimed_fds().is_empty()
+    }
+}
+
+test "conn buffer: draining returns received and unsent descriptors but no sent one" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { MockSocketIo(io) } {
+        std.sync.Shared.with_mutex(io) { mut st => st.room = 4 }
+        let c = ConnBuf.new()
+        c.push_rx([1, 2, 3], [60, 61])
+        c.consume_rx(0, 1)
+        c.queue_tx(uint_msg(1, 0, 1)?, [70])
+        c.queue_tx(uint_msg(1, 0, 2)?, [71, 72])
+        c.flush(9)?
+        assert c.drain_unclaimed_fds() == [61, 71, 72]
+        assert !c.has_pending_tx() && c.rx_bytes_view().len() == 0
+        assert closes_of(io, 70) == 1
+    }
+}
+
+test "conn buffer: more descriptors than one send may carry split ahead of their message" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { MockSocketIo(io) } {
+        let c = ConnBuf.new()
+        let fds: Vec<i32> = []
+        for i in 0..60i32 {
+            fds.push(100 + i)
+        }
+        let msg = uint_msg(1, 0, 9)?
+        c.queue_tx(msg.clone(), move fds)
+        c.flush(9)?
+        std.sync.Shared.with_mutex(io) { mut st =>
+            assert st.tx.len() == 3
+            assert st.tx[0].fds.len() == 28 && st.tx[1].fds.len() == 28 && st.tx[2].fds.len() == 4
+            assert st.tx[0].bytes.len() == 1 && st.tx[1].bytes.len() == 1
+            assert st.tx[2].fds[3] == 159
+            assert st.closed.len() == 60
+        }
+        assert sent_on(io, 9) == msg
+    }
+}
+
+test "conn buffer: a long backlog keeps its order through queue compaction" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { MockSocketIo(io) } {
+        let c = ConnBuf.new()
+        let want: Vec<u8> = []
+        for i in 0..200u32 {
+            let msg = uint_msg(1, 0, i)?
+            want.push_bytes(msg)
+            c.queue_tx(move msg, [])
+        }
+        while c.has_pending_tx() {
+            std.sync.Shared.with_mutex(io) { mut st => st.room = 100 }
+            c.flush(9)?
+        }
+        assert sent_on(io, 9) == want
+    }
+}
+
+/// Queues a chunk for mock socket `fd` and marks it readable.
+priv fn deliver(io: std.sync.Shared<std.sync.Mutex<MockIo>>, mut poller: std.sys.Poller, fd: i32, bytes: [u8], fds: [i32]) fails { std.sys.IoError } {
+    let chunk = MockChunk { fd, bytes: to_vec(bytes), fds: to_fds(fds) }
+    std.sync.Shared.with_mutex(io) { mut st => st.rx.push(chunk.clone()) }
+    std.sys.test_poll_ready(mut poller, fd, std.sys.ReadySet.of(.Readable))?
+}
+
+/// Makes `fds` pending connections and marks the listener readable.
+priv fn dial(io: std.sync.Shared<std.sync.Mutex<MockIo>>, mut poller: std.sys.Poller, fds: [i32]) fails { std.sys.IoError } {
+    std.sync.Shared.with_mutex(io) { mut st =>
+        for fd in fds {
+            st.accepts.push(fd)
+        }
+    }
+    std.sys.test_poll_ready(mut poller, MOCK_LISTENER, std.sys.ReadySet.of(.Readable))?
+}
+
+test "server: split frames reach the right client and a violation ends only its own" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        let out: Vec<ServerEvent> = []
+        let a = ClientId { raw: 1 }
+        let b = ClientId { raw: 2 }
+
+        dial(io, mut poller, [10, 11])?
+        s.step(mut poller, .None, mut out)?
+        assert out == [ServerEvent.ClientConnected(a), ServerEvent.ClientConnected(b)]
+        assert std.sys.test_poll_last_timeout(poller) is .None
+
+        // Client a's message arrives in two pieces with b's whole message in between.
+        let msg_a = uint_msg(1, 1, 2)?
+        let msg_b = uint_msg(1, 0, 3)?
+        deliver(io, mut poller, 10, msg_a.view_of()[..7], [30])?
+        deliver(io, mut poller, 11, msg_b, [])?
+        s.step(mut poller, .Some(5), mut out)?
+        assert out == [ServerEvent.MessageReady { client: b, header: WireHeader { object_id: 1, opcode: 0, size: 12 } }]
+        assert s.next_message(a) is .None
+
+        // An unconsumed message is reported again, without waiting.
+        deliver(io, mut poller, 10, msg_a.view_of()[7..], [])?
+        s.step(mut poller, .None, mut out)?
+        assert std.sys.test_poll_last_timeout(poller) == .Some(0)
+        assert out.len() == 2
+        assert out[0] == ServerEvent.MessageReady { client: b, header: WireHeader { object_id: 1, opcode: 0, size: 12 } }
+        assert out[1] == ServerEvent.MessageReady { client: a, header: WireHeader { object_id: 1, opcode: 1, size: 12 } }
+        s.consume_rx(b, 12, 0)
+        assert s.next_message(b) is .None
+
+        // The violation closes a's socket and its unclaimed descriptor, once each.
+        s.send_protocol_error(mut poller, a, 1, 3, "bad registry")
+        assert_display_error(sent_on(io, 10), 1, 3, "bad registry")?
+        assert closes_of(io, 10) == 1 && closes_of(io, 30) == 1
+        assert !std.sys.test_poll_registered(poller, 10)
+        assert s.client_view(a) is .None && s.next_message(a) is .None
+        s.consume_rx(a, 12, 1)
+        s.send_protocol_error(mut poller, a, 1, 3, "again")
+
+        s.step(mut poller, .None, mut out)?
+        assert out == [ServerEvent.ClientDisconnected(a)]
+        assert s.client_count() == 1 && closes_of(io, 11) == 0
+
+        // b still works both ways.
+        deliver(io, mut poller, 11, uint_msg(1, 0, 4)?, [])?
+        s.step(mut poller, .None, mut out)?
+        assert out.len() == 1 && s.next_message(b) is .Some(_)
+        s.consume_rx(b, 12, 0)
+        let w = WireWriter.new()
+        w.begin_msg(3, 0)
+        w.finish_msg()?
+        assert s.queue_writer(b, mut w)
+        s.step(mut poller, .Some(0), mut out)?
+        assert sent_on(io, 11).len() == 8
+
+        s.close(mut poller)
+        assert closes_of(io, 11) == 1 && closes_of(io, MOCK_LISTENER) == 1
+        assert std.sys.test_poll_count(poller) == 0
+        s.close(mut poller)
+        assert closes_of(io, MOCK_LISTENER) == 1
+    }
+}
+
+test "server: a malformed header and a descriptor flood are violations" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        dial(io, mut poller, [10, 11])?
+        s.step(mut poller, .None, mut out)?
+
+        deliver(io, mut poller, 10, [1, 0, 0, 0, 0, 0, 4, 0], [])?
+        s.step(mut poller, .None, mut out)?
+        assert out == [ServerEvent.ClientDisconnected { client: ClientId { raw: 1 } }]
+        assert_display_error(sent_on(io, 10), 1, WL_DISPLAY_ERROR_INVALID_METHOD, "malformed message header")?
+
+        let flood: [i32; 64] = [99; 64]
+        for _ in 0..4 {
+            deliver(io, mut poller, 11, [0], flood)?
+            s.step(mut poller, .None, mut out)?
+            assert out.is_empty()
+        }
+        deliver(io, mut poller, 11, [0], [98])?
+        s.step(mut poller, .None, mut out)?
+        // The fifth byte leaves the header incomplete, so only the descriptor count can object.
+        assert out == [ServerEvent.ClientDisconnected { client: ClientId { raw: 2 } }]
+        assert closes_of(io, 99) == 256 && closes_of(io, 98) == 1
+    }
+}
+
+test "server: a full socket is watched for writing, and a stuck client is dropped" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        let a = ClientId { raw: 1 }
+        dial(io, mut poller, [10])?
+        s.step(mut poller, .None, mut out)?
+        let readable = std.sys.Interest.of(.Readable)
+
+        std.sync.Shared.with_mutex(io) { mut st => st.room = 3 }
+        let w = WireWriter.new()
+        w.begin_msg(3, 0)
+        w.finish_msg()?
+        assert s.queue_writer(a, mut w)
+        s.step(mut poller, .Some(0), mut out)?
+        assert std.sys.test_poll_interest(poller, 10) == .Some(readable.with(.Writable))
+
+        // The send before the wait is refused, so the readiness event is what flushes.
+        std.sync.Shared.with_mutex(io) { mut st =>
+            st.room = 5
+            st.refuse_sends = 1
+        }
+        std.sys.test_poll_ready(mut poller, 10, std.sys.ReadySet.of(.Writable))?
+        s.step(mut poller, .Some(0), mut out)?
+        assert sent_on(io, 10).len() == 8
+        assert std.sys.test_poll_interest(poller, 10) == .Some(readable)
+
+        let blob: Vec<u8> = Vec.filled(60000, 0)
+        let accepted: u64 = 0
+        loop {
+            w.begin_msg(3, 1)
+            w.put_array(blob)?
+            w.put_fd(80)
+            w.finish_msg()?
+            if !s.queue_writer(a, mut w) { break }
+            accepted += 1
+        }
+        assert accepted == MAX_TX_BACKLOG / 60012
+        w.begin_msg(3, 1)
+        w.put_fd(81)
+        w.finish_msg()?
+        assert !s.queue_writer(a, mut w) && closes_of(io, 81) == 1
+        s.step(mut poller, .None, mut out)?
+        assert out == [ServerEvent.ClientDisconnected(a)]
+        assert closes_of(io, 80) == accepted + 1 && closes_of(io, 10) == 1
+
+        w.put_fd(82)
+        assert !s.queue_writer(a, mut w) && closes_of(io, 82) == 1
+    }
+}
+
+test "server: nothing more is read from a client whose message waits to be consumed" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        let a = ClientId { raw: 1 }
+        dial(io, mut poller, [10])?
+        s.step(mut poller, .None, mut out)?
+        let msg = uint_msg(1, 0, 2)?
+        for _ in 0..3 {
+            deliver(io, mut poller, 10, msg, [])?
+            s.step(mut poller, .None, mut out)?
+            assert out.len() == 1
+            let .Some(conn) = s.client_view(a) else { fail ObjectMapError.NotFound }
+            assert conn.buf.rx_bytes_view().len() == 12
+        }
+        s.consume_rx(a, 12, 0)
+        std.sys.test_poll_ready(mut poller, 10, std.sys.ReadySet.of(.Readable))?
+        s.step(mut poller, .None, mut out)?
+        assert out.len() == 1 && s.next_message(a) is .Some(_)
+    }
+}
+
+test "server: a hangup is reported after the messages that came before it" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        let a = ClientId { raw: 1 }
+        let hangup = std.sys.ReadySet.of(.Readable).with(.Hangup)
+        dial(io, mut poller, [10])?
+        s.step(mut poller, .None, mut out)?
+        deliver(io, mut poller, 10, uint_msg(1, 0, 2)?, [])?
+        std.sync.Shared.with_mutex(io) { mut st => st.ended.push(10) }
+        std.sys.test_poll_ready(mut poller, 10, hangup)?
+        s.step(mut poller, .None, mut out)?
+        assert out.len() == 1 && out[0] is .MessageReady { .. }
+        s.consume_rx(a, 12, 0)
+        std.sys.test_poll_ready(mut poller, 10, hangup)?
+        s.step(mut poller, .None, mut out)?
+        assert out == [ServerEvent.ClientDisconnected(a)]
+    }
+}
+
+test "server: running out of descriptors pauses accepting until a client leaves" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        std.sync.Shared.with_mutex(io) { mut st => st.accept_errno = .Some(std.os.EMFILE) }
+        dial(io, mut poller, [10])?
+        s.step(mut poller, .None, mut out)?
+        assert out.len() == 1 && !std.sys.test_poll_registered(poller, MOCK_LISTENER)
+        s.step(mut poller, .Some(0), mut out)?
+        assert !std.sys.test_poll_registered(poller, MOCK_LISTENER)
+
+        // Text that can't be encoded still ends the client, with the object and code.
+        s.send_protocol_error(mut poller, ClientId { raw: 1 }, 1, 0, "b\0e")
+        assert_display_error(sent_on(io, 10), 1, 0, "")?
+        s.step(mut poller, .Some(0), mut out)?
+        assert std.sys.test_poll_registered(poller, MOCK_LISTENER)
+
+        // With no client to wait for, the failure is the caller's.
+        std.sync.Shared.with_mutex(io) { mut st => st.accept_errno = .Some(std.os.EMFILE) }
+        dial(io, mut poller, [])?
+        let failed = (try s.step(mut poller, .Some(0), mut out)).err()
+        assert failed == .Some(std.sys.io_of(std.os.EMFILE, ""))
+    }
+}
+
+test "server: objects live per client, and destroying a client's object queues delete_id" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+        let a = ClientId { raw: 1 }
+        let b = ClientId { raw: 2 }
+        dial(io, mut poller, [10, 11])?
+        s.step(mut poller, .None, mut out)?
+
+        s.insert_object(a, 2, entry("wl_registry"))?
+        s.insert_object(b, 2, entry("wl_callback"))?
+        assert (try s.insert_object(a, 2, entry("wl_shm"))).is_err()
+        let offer = s.alloc_object(a, entry("wl_data_offer"))?
+        assert s.destroy_object(a, offer)?.interface == "wl_data_offer"
+        assert s.destroy_object(a, 2)?.interface == "wl_registry"
+        assert (try s.destroy_object(a, 2)).is_err()
+        assert (try s.destroy_object(ClientId { raw: 9 }, 2)).is_err()
+        let .Some(conn) = s.client_view(b) else { fail ObjectMapError.NotFound }
+        assert conn.objects.contains(2)
+
+        s.step(mut poller, .Some(0), mut out)?
+        // Only the client-allocated ID is announced.
+        assert sent_on(io, 10) == uint_msg(WL_DISPLAY_ID, 1, 2)?
+        assert sent_on(io, 11).is_empty()
+    }
+}
+
+test "server: the caller's own poll tokens pass through" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        std.sys.Poll.register(mut poller, 77, std.sys.Token { raw: 5 }, std.sys.Interest.of(.Readable))?
+        std.sys.test_poll_ready(mut poller, 77, std.sys.ReadySet.of(.Readable))?
+        waker.wake()
+        let out: Vec<ServerEvent> = []
+        s.step(mut poller, .None, mut out)?
+        assert out.len() == 2
+        assert out[0] is .External(e) && e.token == std.sys.WAKE_TOKEN
+        assert out[1] is .External(e) && e.token.raw == 5
+    }
+}
+
+/// Steps `s` until `out` holds an event, for at most 5 seconds.
+priv fn step_live(mut s: Server, mut poller: std.sys.Poller, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
+    for _ in 0..5 {
+        s.step(mut poller, .Some(1_000_000_000), mut out)?
+        if !out.is_empty() {
+            return
+        }
+    }
+    fail std.sys.io(std.sys.IoKind.TimedOut, "server step")
+}
+
+@timeout(ms: 20000)
+test "server live: real clients exchange frames and a sealed memfd, and errors end one client" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("wayland-0")?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind(path, mut poller)?
+        defer s.close(mut poller)
+        let out: Vec<ServerEvent> = []
+
+        let ca = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move ca)
+        let cb = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move cb)
+        step_live(mut s, mut poller, mut out)?
+        let a = ClientId { raw: 1 }
+        let b = ClientId { raw: 2 }
+        assert out == [ServerEvent.ClientConnected(a), ServerEvent.ClientConnected(b)]
+
+        // Client a sends a memfd with the first byte of its message, then the rest.
+        let payload = std.bytes.of_str("bwl-live-shm-pool")
+        let msg = uint_msg(6, 0, 17)?
+        {
+            let memfd = memfd_from_bytes(c"bwl-live", payload, true)?
+            defer std.os.close_quiet(move memfd)
+            assert scm_send_raw(ca.borrow().raw_fd(), msg.view_of()[..1], [memfd.borrow().raw_fd()])? == 1
+        }
+        s.step(mut poller, .Some(1_000_000_000), mut out)?
+        assert out.is_empty() && s.next_message(a) is .None
+        std.sys.Net.send(ca, msg.view_of()[1..])?
+        step_live(mut s, mut poller, mut out)?
+        assert out == [ServerEvent.MessageReady { client: a, header: WireHeader { object_id: 6, opcode: 0, size: 12 } }]
+
+        let (size, shm_raw) = {
+            let .Some(conn) = s.client_view(a) else { fail ObjectMapError.NotFound }
+            let data = conn.buf.rx_bytes_view()
+            let r = WireReader.begin(data, 0, 0)?
+            let shm = r.read_fd(conn.buf.rx_fds_view())?
+            let n = r.read_u32(data)?
+            r.finish()?
+            (n, shm)
+        }
+        s.consume_rx(a, 12, 1)
+        assert size.to_u64() == payload.len()
+        let mapped = {
+            let shm = std.os.from_raw(shm_raw)
+            defer std.os.close_quiet(move shm)
+            std.sys.Fs.mmap_shm_ro_fd(shm)?
+        }
+        defer { let _ = (try std.SharedReadMap.close(move mapped)).ok() }
+        let copy: [u8; 17] = [0; 17]
+        mapped.copy_out(0, mut copy)
+        assert std.bytes.to_str(copy)? == "bwl-live-shm-pool"
+
+        // The server passes one end of a socketpair to b, and keeps no copy of it.
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move near)
+        let w = WireWriter.new()
+        w.begin_msg(9, 2)
+        w.put_u32(5)
+        w.put_fd(std.os.into_raw(move far))
+        w.finish_msg()?
+        assert s.queue_writer(b, mut w)
+        s.step(mut poller, .Some(0), mut out)?
+        let buf: [u8; 256] = [0; 256]
+        let fds: [i32; 4] = [-1; 4]
+        let got = scm_recv_raw(cb.borrow().raw_fd(), mut buf, mut fds)?
+        assert got == ScmRecvResult { bytes: 12, fds: 1 }
+        assert to_vec(buf[..12]) == uint_msg(9, 2, 5)?
+        std.os.close_quiet(move std.os.from_raw(fds[0]))
+        assert peer_is_gone(near)?
+
+        // Client a leaves a descriptor unclaimed, then breaks the protocol.
+        let (watch, passed) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move watch)
+        {
+            defer std.sys.Net.close_quiet(move passed)
+            assert scm_send_raw(ca.borrow().raw_fd(), msg, [passed.borrow().raw_fd()])? == 12
+        }
+        step_live(mut s, mut poller, mut out)?
+        assert out.len() == 1 && s.next_message(a) is .Some(_)
+        assert !peer_is_gone(watch)?
+        s.send_protocol_error(mut poller, a, 6, 2, "invalid fd")
+        assert peer_is_gone(watch)?
+        let err = scm_recv_raw(ca.borrow().raw_fd(), mut buf, mut fds)?
+        assert_display_error(buf[..err.bytes], 6, 2, "invalid fd")?
+        assert scm_recv_raw(ca.borrow().raw_fd(), mut buf, mut fds)?.bytes == 0
+        step_live(mut s, mut poller, mut out)?
+        assert out == [ServerEvent.ClientDisconnected(a)]
+
+        // Client b is unaffected, and the server's shutdown reaches it.
+        std.sys.Net.send(cb, msg)?
+        step_live(mut s, mut poller, mut out)?
+        assert out.len() == 1 && s.next_message(b) is .Some(_)
+        s.consume_rx(b, 12, 0)
+        s.close(mut poller)
+        assert scm_recv_raw(cb.borrow().raw_fd(), mut buf, mut fds)?.bytes == 0
+        let refused: Option<std.sys.IoKind> = try {
+            std.sys.Net.close_quiet(move std.sys.Unix.connect(path)?)
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        assert refused == .Some(std.sys.IoKind.Other { code: std.os.ECONNREFUSED })
+        std.sys.Fs.remove(path)?
+    }
+}
+
+/// Whether every descriptor for the other end of `fd` is closed.
+priv fn peer_is_gone(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.recv_upto(fd, mut rx, 1)? == 0
+    } catch {
+        e => if e.kind is .WouldBlock { false } else { fail e },
+    }
+}

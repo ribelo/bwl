@@ -1,0 +1,28 @@
+/// Command that turns one Wayland protocol XML file into a Blood module.
+namespace bwl
+
+/// Reads arguments `XML_PATH OUT_PATH NAMESPACE`, generates the module and writes it to `OUT_PATH`.
+/// Exits 2 on a usage error and 1 when reading, parsing or writing fails.
+/// Blood wires host services only into a function named `main`, so a binary calls this from its own.
+pub fn gen_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(xml_path) = std.sys.Env.arg(0) else { return usage() }
+    let .Some(out_path) = std.sys.Env.arg(1) else { return usage() }
+    let .Some(ns) = std.sys.Env.arg(2) else { return usage() }
+    if std.sys.Env.arg(3).is_some() {
+        return usage()
+    }
+    let xml_bytes = try { std.sys.Fs.read(xml_path)? } catch { e => return failed("$e") }
+    let spec = try { parse_protocol_xml(xml_bytes)? } catch { e => return failed("$xml_path: $e") }
+    try { std.sys.write_text(out_path, codegen_protocol(spec, ns))? } catch { e => return failed("$e") }
+    0
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gen_main: $why")
+    1
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: gen_main XML_PATH OUT_PATH NAMESPACE")
+    2
+}

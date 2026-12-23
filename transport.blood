@@ -1,0 +1,285 @@
+/// Non-blocking `AF_UNIX` transport for Wayland byte streams with `SCM_RIGHTS` descriptors.
+///
+/// [[SocketIo]] is the socket boundary (real sockets under [[SocketIo.Live]], a mock in tests) and
+/// [[ConnBuf]] the per-connection buffering above it. Descriptors are raw `i32`s with one owner at
+/// a time: a `ConnBuf` owns every descriptor pushed or queued into it until `consume_rx` hands it to
+/// the caller, `flush` closes it after the kernel took its duplicate, or `drain_unclaimed_fds`
+/// returns it for closing.
+namespace bwl
+
+/// Most descriptors attached to one `sendmsg`: `libwayland-client` receives with room for 28 and
+/// would lose the rest to `MSG_CTRUNC`.
+pub const TX_MAX_FDS: u64 = 28
+
+/// Consumed `tx_queue` slots tolerated before the queue is compacted.
+priv const TX_COMPACT_MIN: u64 = 64
+
+/// Outcome of one `SocketIo.recv_scm`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ScmRecvStep {
+    /// `bytes > 0` bytes and `fds` descriptors landed at the start of the caller's slices.
+    Data { bytes: u64, fds: u64 }
+    WouldBlock
+    /// The peer closed its side and every byte was read.
+    Eof
+}
+
+/// Outcome of one `SocketIo.send_scm`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ScmSendStep {
+    /// The socket took the first `bytes` bytes, and duplicates of all descriptors passed.
+    Sent { bytes: u64 }
+    WouldBlock
+}
+
+/// The socket operations a Wayland server makes. No operation waits.
+pub service SocketIo default SocketIo.Live {
+    /// A non-blocking listener bound to `path`. The caller removes `path` after closing it.
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError };
+    /// The next pending connection, non-blocking, or `.None` when there is none.
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError };
+    /// Reads once. Received descriptors are `CLOEXEC` and belong to the caller.
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError };
+    /// Writes once. `data` must not be empty; the caller keeps its copies of `fds`.
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError };
+    /// Closes a descriptor the caller owns.
+    fn close_fd(fd: i32);
+}
+
+/// Real `AF_UNIX` sockets.
+pub layer SocketIo.Live: SocketIo needs { std.sys.Unix, std.sys.Net, ScmSys } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } {
+        nonblocking_raw(move std.sys.Unix.listen(path, backlog)?)?
+    }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } {
+        let l = std.os.from_raw(listener)
+        defer { let _ = std.os.into_raw(move l) }
+        try {
+            .Some(nonblocking_raw(move std.sys.Unix.accept(l)?)?)
+        } catch {
+            e => if e.kind is .WouldBlock { .None } else { fail e },
+        }
+    }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } {
+        try {
+            let got = scm_recv_raw(fd, mut buf, mut fds)?
+            if got.bytes == 0 { .Eof } else { .Data { bytes: got.bytes, fds: got.fds } }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { .WouldBlock } else { fail std.sys.io_of(code, "") },
+        }
+    }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } {
+        try {
+            .Sent(scm_send_raw(fd, data, fds)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { .WouldBlock } else { fail std.sys.io_of(code, "") },
+        }
+    }
+    fn close_fd(fd: i32) {
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+}
+
+/// Switches `fd` to non-blocking and gives up its linear handle, closing it on failure.
+priv fn nonblocking_raw(move fd: std.os.Fd) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    std.os.into_raw(move fd)
+}
+
+/// Bytes to send, and the descriptors that must arrive no later than its first byte.
+pub struct OutFrame {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+/// Receive and send buffers of one connection.
+pub struct ConnBuf {
+    priv rx_bytes: std.bytes.Bytes
+    /// Bytes at the front of `rx_bytes` already consumed.
+    priv rx_byte_head: u64
+    priv rx_fds: Vec<i32>
+    /// Descriptors at the front of `rx_fds` already handed out.
+    priv rx_fd_head: u64
+    priv tx_queue: Vec<OutFrame>
+    /// Frames at the front of `tx_queue` already sent.
+    priv tx_head: u64
+    /// Bytes of the head frame already sent.
+    priv tx_byte_off: u64
+    /// Whether the kernel took the head frame's descriptors.
+    priv tx_fds_sent: bool
+    priv tx_bytes_pending: u64
+    priv tx_fds_pending: u64
+}
+
+/// Empty buffers.
+pub fn ConnBuf.new() -> ConnBuf {
+    ConnBuf {
+        rx_bytes: std.bytes.Bytes.new(),
+        rx_byte_head: 0,
+        rx_fds: [],
+        rx_fd_head: 0,
+        tx_queue: [],
+        tx_head: 0,
+        tx_byte_off: 0,
+        tx_fds_sent: false,
+        tx_bytes_pending: 0,
+        tx_fds_pending: 0,
+    }
+}
+
+/// Appends received bytes and takes ownership of the descriptors that came with them.
+pub fn ConnBuf.push_rx(mut c: ConnBuf, bytes: [u8], fds: [i32]) {
+    c.rx_bytes.consume(c.rx_byte_head)
+    c.rx_byte_head = 0
+    c.rx_bytes.push_bytes(bytes)
+    c.rx_fds.drop_front(c.rx_fd_head)
+    c.rx_fd_head = 0
+    for fd in fds {
+        c.rx_fds.push(fd)
+    }
+}
+
+/// The header of the first unconsumed message once all of it arrived, or `.None` until then.
+/// Fails `InvalidHeaderSize` when the stream is malformed and can never be framed again.
+pub fn ConnBuf.peek_frame(c: ConnBuf) -> Option<WireHeader> fails { WireError } {
+    let data = c.rx_bytes_view()
+    if data.len() < WIRE_HEADER_SIZE {
+        return .None
+    }
+    let header = wire_peek_header(data, 0)?
+    if data.len() < header.size.to_u64() { .None } else { .Some(header) }
+}
+
+/// Every unconsumed received byte.
+pub fn ConnBuf.rx_bytes_view(c: ConnBuf) -> [u8] {
+    c.rx_bytes.view_range(c.rx_byte_head, c.rx_bytes.len())
+}
+
+/// Every received descriptor not yet handed out, oldest first. They stay owned by `c`.
+pub fn ConnBuf.rx_fds_view(c: ConnBuf) -> [i32] {
+    c.rx_fds.view_of()[c.rx_fd_head..]
+}
+
+/// Drops `byte_count` bytes and hands the first `fd_count` descriptors to the caller, who read
+/// them from `rx_fds_view` and owns them from now on.
+pub fn ConnBuf.consume_rx(mut c: ConnBuf, byte_count: u64, fd_count: u64)
+    requires byte_count <= c.rx_bytes.len() - c.rx_byte_head && fd_count <= c.rx_fds.len() - c.rx_fd_head {
+    c.rx_byte_head += byte_count
+    c.rx_fd_head += fd_count
+}
+
+/// Queues `bytes` and takes ownership of `fds`. Descriptors past `TX_MAX_FDS` ride on one-byte
+/// frames split off the front, so each still arrives before the message that names it. Every
+/// batch of descriptors needs a byte to travel with.
+pub fn ConnBuf.queue_tx(mut c: ConnBuf, move bytes: Vec<u8>, move fds: Vec<i32>)
+    requires fds.len() <= bytes.len() * TX_MAX_FDS {
+    if bytes.len() == 0 {
+        return
+    }
+    c.tx_bytes_pending += bytes.len()
+    c.tx_fds_pending += fds.len()
+    let split: u64 = 0
+    while fds.len() > TX_MAX_FDS {
+        c.tx_queue.push(OutFrame { bytes: [bytes[split]], fds: fds.slice(0, TX_MAX_FDS) })
+        fds.drop_front(TX_MAX_FDS)
+        split += 1
+    }
+    bytes.consume(split)
+    c.tx_queue.push(OutFrame { bytes: move bytes, fds: move fds })
+}
+
+/// Queues every message in `w`, takes ownership of its descriptors, and leaves `w` empty.
+pub fn ConnBuf.queue_writer(mut c: ConnBuf, mut w: WireWriter) {
+    let full = std.mem.replace(mut w, WireWriter.new())
+    let WireWriter { bytes, fds, .. } = move full
+    c.queue_tx(bytes.into_vec(), move fds)
+}
+
+/// Whether `flush` has bytes left to send.
+pub fn ConnBuf.has_pending_tx(c: ConnBuf) -> bool {
+    c.tx_bytes_pending > 0
+}
+
+/// Bytes queued and not yet taken by the socket.
+pub fn ConnBuf.pending_tx_bytes(c: ConnBuf) -> u64 {
+    c.tx_bytes_pending
+}
+
+/// Descriptors queued and not yet taken by the socket.
+pub fn ConnBuf.pending_tx_fds(c: ConnBuf) -> u64 {
+    c.tx_fds_pending
+}
+
+/// Sends queued frames on `fd` until none are left or the socket is full (`has_pending_tx` tells
+/// which). A frame's descriptors go with its first byte and are closed here once the kernel holds
+/// its own duplicates, so no retry can send them again.
+pub fn ConnBuf.flush(mut c: ConnBuf, fd: i32) needs { SocketIo } fails { std.sys.IoError } {
+    while c.tx_head < c.tx_queue.len() {
+        let step = {
+            let frame = c.tx_queue.view_of()[c.tx_head..c.tx_head + 1]
+            let fd_count: u64 = if c.tx_fds_sent { 0 } else { frame[0].fds.len() }
+            SocketIo.send_scm(fd, frame[0].bytes.view_of()[c.tx_byte_off..], frame[0].fds.view_of()[..fd_count])?
+        }
+        match step {
+            .WouldBlock => return
+            .Sent(n) => {
+                c.close_tx_fds()
+                c.advance_tx(n)
+            }
+        }
+    }
+}
+
+/// Closes the head frame's descriptors after the kernel duplicated them.
+priv fn ConnBuf.close_tx_fds(mut c: ConnBuf) needs { SocketIo } {
+    if c.tx_fds_sent {
+        return
+    }
+    c.tx_fds_sent = true
+    let fds = std.mem.take(mut c.tx_queue[c.tx_head].fds)
+    c.tx_fds_pending -= fds.len()
+    for fd in fds {
+        SocketIo.close_fd(fd)
+    }
+}
+
+/// Moves the send cursor over `n` bytes of the head frame.
+priv fn ConnBuf.advance_tx(mut c: ConnBuf, n: u64) {
+    c.tx_bytes_pending -= n
+    c.tx_byte_off += n
+    if c.tx_byte_off < c.tx_queue[c.tx_head].bytes.len() {
+        return
+    }
+    c.tx_head += 1
+    c.tx_byte_off = 0
+    c.tx_fds_sent = false
+    if c.tx_head == c.tx_queue.len() || (c.tx_head >= TX_COMPACT_MIN && c.tx_head * 2 >= c.tx_queue.len()) {
+        c.tx_queue.drop_front(c.tx_head)
+        c.tx_head = 0
+    }
+}
+
+/// Takes every descriptor `c` still owns, received or unsent, for the caller to close. Queued
+/// bytes are dropped with them, since they can no longer be sent faithfully.
+pub fn ConnBuf.drain_unclaimed_fds(mut c: ConnBuf) -> Vec<i32> {
+    let left = std.mem.replace(mut c, ConnBuf.new())
+    let out: Vec<i32> = []
+    for fd in left.rx_fds_view() {
+        out.push(fd)
+    }
+    for i in left.tx_head..left.tx_queue.len() {
+        for fd in left.tx_queue[i].fds {
+            out.push(fd)
+        }
+    }
+    out
+}

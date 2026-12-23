@@ -78,6 +78,7 @@ pub enum XmlSpecError {
     UnexpectedTag { tag: str }
 }
 
+@derive(Copy)
 priv enum ParseMsgKind {
     None
     Request

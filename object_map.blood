@@ -1,0 +1,111 @@
+/// Per-client Wayland object registry: which protocol object each 32-bit ID names.
+///
+/// The client allocates IDs in `CLIENT_ID_MIN..=CLIENT_ID_MAX`, the server in
+/// `SERVER_ID_MIN..=SERVER_ID_MAX`, and ID `1` is always the `wl_display` singleton. Client IDs are
+/// chosen by an untrusted peer, so the registry is a keyed `std.SecureMap`.
+namespace bwl
+
+/// The `wl_display` singleton every connection starts with.
+pub const WL_DISPLAY_ID: u32 = 1
+pub const CLIENT_ID_MIN: u32 = 1
+pub const CLIENT_ID_MAX: u32 = 0xFEFF_FFFFu32
+pub const SERVER_ID_MIN: u32 = 0xFF00_0000u32
+pub const SERVER_ID_MAX: u32 = 0xFFFF_FFFFu32
+
+/// What an object ID names. `tag` is opaque here: the compositor stores its own slot in it.
+@derive(std.Eq, std.Show)
+pub struct ObjectEntry {
+    pub interface: str
+    pub version: u32
+    pub tag: u64
+}
+
+/// Why an [[ObjectMap]] operation was refused.
+@derive(Copy, std.Eq, std.Show)
+pub enum ObjectMapError {
+    /// The ID is outside the client range.
+    InvalidId
+    /// The ID already names a live object.
+    AlreadyAllocated
+    /// The ID names no live object.
+    NotFound
+    /// `wl_display` lives as long as its connection.
+    CannotDestroyDisplay
+    /// Every server-side ID was handed out.
+    ServerIdsExhausted
+}
+
+/// The live objects of one client.
+pub struct ObjectMap {
+    priv entries: std.SecureMap<u32, ObjectEntry>
+    /// Next ID `alloc_server` returns, or `0` once `SERVER_ID_MAX` was handed out.
+    priv next_server_id: u32
+}
+
+/// A registry holding only `wl_display`, keyed with fresh OS entropy.
+pub fn ObjectMap.new() -> ObjectMap needs { std.sys.Random } fails { std.sys.IoError } {
+    let key = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    ObjectMap.with_key(key)
+}
+
+/// A registry holding only `wl_display`, keyed with `key` (which must be secret from the client).
+pub fn ObjectMap.with_key(key: std.crypto.SipKey) -> ObjectMap {
+    let entries = std.SecureMap.with_key<u32, ObjectEntry>(key)
+    entries.insert(WL_DISPLAY_ID, ObjectEntry { interface: "wl_display", version: 1, tag: 0 })
+    ObjectMap { entries, next_server_id: SERVER_ID_MIN }
+}
+
+/// Registers the client-allocated `id` (a `new_id` argument).
+pub fn ObjectMap.insert_client(mut m: ObjectMap, id: u32, move entry: ObjectEntry) fails { ObjectMapError } {
+    if !ObjectMap.is_client_id(id) {
+        fail .InvalidId
+    }
+    if m.entries.contains(id) {
+        fail .AlreadyAllocated
+    }
+    m.entries.insert(id, move entry)
+}
+
+/// Registers a server-created object and returns its ID. IDs are handed out in sequence and never
+/// reused, which keeps them dense as `libwayland-client` requires.
+pub fn ObjectMap.alloc_server(mut m: ObjectMap, move entry: ObjectEntry) -> u32 fails { ObjectMapError } {
+    let id = m.next_server_id
+    if id == 0 {
+        fail .ServerIdsExhausted
+    }
+    m.next_server_id = if id == SERVER_ID_MAX { 0 } else { id + 1 }
+    m.entries.insert(id, move entry)
+    id
+}
+
+/// Borrows the entry `id` names.
+pub fn ObjectMap.get_view(m: ObjectMap, id: u32) -> Option<view ObjectEntry> {
+    m.entries.get_view(id)
+}
+
+/// Whether `id` names a live object.
+pub fn ObjectMap.contains(m: ObjectMap, id: u32) -> bool {
+    m.entries.contains(id)
+}
+
+/// Number of live objects, `wl_display` included.
+pub fn ObjectMap.len(m: ObjectMap) -> u64 {
+    m.entries.len()
+}
+
+/// Forgets `id` and returns what it named. For an ID where `is_client_id` holds, the client must
+/// then be told with `wl_display.delete_id` before it may reuse the ID.
+pub fn ObjectMap.remove(mut m: ObjectMap, id: u32) -> ObjectEntry fails { ObjectMapError } {
+    if id == WL_DISPLAY_ID {
+        fail .CannotDestroyDisplay
+    }
+    match move m.entries.remove(id) {
+        .Some(entry) => entry
+        .None => fail .NotFound
+    }
+}
+
+/// Whether `id` lies in the client-allocated range.
+pub fn ObjectMap.is_client_id(id: u32) -> bool {
+    id >= CLIENT_ID_MIN && id <= CLIENT_ID_MAX
+}

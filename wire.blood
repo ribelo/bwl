@@ -99,6 +99,7 @@ pub fn wire_peek_header(data: [u8], offset: u64) -> WireHeader fails { WireError
 }
 
 /// Cursor decoding the arguments of a single framed Wayland wire message.
+@derive(Copy)
 pub struct WireReader {
     pub header: WireHeader
     priv pos: u64

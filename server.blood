@@ -1,0 +1,475 @@
+/// Multi-client Wayland server on one `std.sys.Poll` queue, with no callbacks and no threads.
+///
+/// The compositor loops on [[Server.step]] and handles the events it returns:
+///
+///   MessageReady   while `next_message` returns a header: decode the frame with `WireReader` from
+///                  `client_view(..).buf`, then `consume_rx` its bytes and descriptors
+///   any time       `queue_writer` events for a client; the next `step` sends them
+///   on a violation `send_protocol_error`, which ends that client only
+///
+/// Every `ClientConnected` is matched by exactly one `ClientDisconnected`, however the connection
+/// ends, so per-client compositor state has one place to be released.
+namespace bwl
+
+/// Tokens with this bit are the server's. A caller may register its own descriptors (DRM, input,
+/// timers) in the same poller under tokens without it.
+pub const SERVER_TOKEN_BIT: u64 = 0x8000_0000_0000_0000u64
+
+/// The listening socket's poll token. A client's is `SERVER_TOKEN_BIT | ClientId.raw`, and client
+/// IDs start at 1 and are never reused, so a stale event can't reach a newer client.
+pub const LISTENER_TOKEN: u64 = SERVER_TOKEN_BIT
+
+/// Most unsent bytes a client may leave queued before it counts as stuck and is disconnected.
+pub const MAX_TX_BACKLOG: u64 = 1_048_576
+
+/// Most unsent descriptors a client may leave queued before it is disconnected.
+pub const MAX_TX_FDS: u64 = 256
+
+/// Most received descriptors held for messages that have not arrived in full.
+pub const MAX_RX_FDS: u64 = 256
+
+/// `wl_display.error` codes defined by the core protocol.
+pub const WL_DISPLAY_ERROR_INVALID_METHOD: u32 = 1
+
+priv const LISTEN_BACKLOG: i32 = 128
+priv const RX_CHUNK: u64 = 16_384
+priv const WL_DISPLAY_EVT_ERROR: u16 = 0
+priv const WL_DISPLAY_EVT_DELETE_ID: u16 = 1
+
+/// Names one connection for the life of the server.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct ClientId {
+    pub raw: u64
+}
+
+/// One connected client.
+pub struct ClientConn {
+    pub id: ClientId
+    pub fd: i32
+    pub buf: ConnBuf
+    pub objects: ObjectMap
+    /// The client overran its send backlog; the next `step` disconnects it.
+    pub closing: bool
+    /// Whether the poller watches `fd` for `Writable` too.
+    priv watching_tx: bool
+}
+
+/// What `Server.step` reports.
+@derive(Copy, std.Eq, std.Show)
+pub enum ServerEvent {
+    ClientConnected { client: ClientId }
+    /// The connection is closed and its state dropped.
+    ClientDisconnected { client: ClientId }
+    /// At least one whole message is buffered; `header` is the first one's. Reported again by
+    /// every `step` until the caller consumes it.
+    MessageReady { client: ClientId, header: WireHeader }
+    /// A descriptor or waker the caller registered in the poller itself is ready.
+    External { event: std.sys.PollEvent }
+}
+
+/// A listening socket and its clients.
+pub struct Server {
+    pub listener_fd: i32
+    /// The socket's path. The caller removes it after `close`.
+    pub socket_path: str
+    priv next_client_id: u64
+    priv clients: std.SecureMap<u64, ClientConn>
+    /// Keys every client's `ObjectMap`.
+    priv object_key: std.crypto.SipKey
+    priv ready_scratch: Vec<std.sys.PollEvent>
+    priv rx_scratch: Vec<u8>
+    /// Disconnected clients not yet reported.
+    priv gone: Vec<ClientId>
+    /// Set while the process is out of descriptors: how many clients there were when `accept`
+    /// failed. The listener is unwatched until one of them leaves.
+    priv accept_paused_at: Option<u64>
+}
+
+/// What a client's receive buffer or socket calls for next.
+priv enum ConnState {
+    Idle
+    Ready { header: WireHeader }
+    Violation { message: str }
+    Lost
+}
+
+/// Listens on `path` and registers the listener in `poller`.
+pub fn Server.bind(path: str, mut poller: std.sys.Poller) -> Server
+    needs { std.sys.Poll, std.sys.Random, SocketIo } fails { std.sys.IoError } {
+    let object_key = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    let clients = std.SecureMap.new<u64, ClientConn>()?
+    let listener = SocketIo.listen(path, LISTEN_BACKLOG)?
+    errdefer SocketIo.close_fd(listener)
+    std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    Server {
+        listener_fd: listener,
+        socket_path: path.clone(),
+        next_client_id: 1,
+        clients: move clients,
+        object_key,
+        ready_scratch: Vec.with_capacity(std.sys.POLL_BATCH),
+        rx_scratch: Vec.filled(RX_CHUNK, 0),
+        gone: [],
+        accept_paused_at: .None,
+    }
+}
+
+/// Runs one turn: sends what is queued, waits up to `timeout_ns` (`.None`: until something
+/// happens), accepts, receives, and writes the events into `out`, which is cleared first. It does
+/// not wait while a buffered message or a disconnect is still to be reported.
+///
+/// A client's failure ends that client only. `step` itself fails when the poller or the listener
+/// does; `out` still holds the events gathered so far, and calling again is safe.
+pub fn Server.step(mut s: Server, mut poller: std.sys.Poller, timeout_ns: Option<u64>, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
+    out.clear()
+    s.resume_accept(mut poller)?
+    s.settle_clients(mut poller, mut out)
+    s.report_gone(mut out)
+    let wait: Option<u64> = if out.is_empty() { timeout_ns } else { .Some(0) }
+    let _ = std.sys.Poll.wait(mut poller, mut s.ready_scratch, wait)?
+    let listener_ready = false
+    for i in 0..s.ready_scratch.len() {
+        let event = s.ready_scratch[i]
+        let raw = event.token.raw
+        if raw == LISTENER_TOKEN {
+            listener_ready = true
+        } else if raw < SERVER_TOKEN_BIT || raw - SERVER_TOKEN_BIT >= s.next_client_id {
+            out.push(.External(event))
+        } else {
+            s.on_client(mut poller, raw - SERVER_TOKEN_BIT, event, mut out)
+        }
+    }
+    s.report_gone(mut out)
+    // Last, because it is the one part of the turn that can fail.
+    if listener_ready {
+        s.accept_all(mut poller, mut out)?
+    }
+}
+
+/// Borrows a connected client.
+pub fn Server.client_view(s: Server, client: ClientId) -> Option<view ClientConn> {
+    s.clients.get_view(client.raw)
+}
+
+/// Number of connected clients.
+pub fn Server.client_count(s: Server) -> u64 {
+    s.clients.len()
+}
+
+/// The header of `client`'s first whole buffered message. `.None` when there is none, the client
+/// is gone, or its stream is malformed (the next `step` then disconnects it).
+pub fn Server.next_message(s: Server, client: ClientId) -> Option<WireHeader> {
+    match s.clients.get_view(client.raw) {
+        .Some(conn) => conn.buf.peek_frame() ?? .None
+        .None => .None
+    }
+}
+
+/// Consumes a decoded message: `byte_count` bytes, and `fd_count` descriptors the caller now owns.
+/// Does nothing when `client` is gone (its descriptors were closed with it).
+pub fn Server.consume_rx(mut s: Server, client: ClientId, byte_count: u64, fd_count: u64) {
+    let .Some(conn) = s.clients.remove(client.raw) else { return }
+    conn.buf.consume_rx(byte_count, fd_count)
+    s.clients.insert(client.raw, move conn)
+}
+
+/// Queues every message in `w` for `client` and leaves `w` empty. The server owns the
+/// descriptors in `w` from now on. Returns `false`, with the messages dropped and the descriptors
+/// closed, when the client is gone or no longer keeps up with its events.
+pub fn Server.queue_writer(mut s: Server, client: ClientId, mut w: WireWriter) -> bool needs { SocketIo } {
+    let found = s.clients.remove(client.raw)
+    let .Some(conn) = found else {
+        close_all(w.fds)
+        w.clear()
+        return false
+    }
+    if conn.closing {
+        close_all(w.fds)
+        w.clear()
+    } else {
+        conn.buf.queue_writer(mut w)
+        conn.closing = tx_overrun(conn.buf)
+    }
+    let accepted = !conn.closing
+    s.clients.insert(client.raw, move conn)
+    accepted
+}
+
+/// Registers the object a client created under its own `id`. Like every object operation, fails
+/// `NotFound` when the client is gone.
+pub fn Server.insert_object(mut s: Server, client: ClientId, id: u32, move entry: ObjectEntry) fails { ObjectMapError } {
+    let .Some(conn) = s.clients.remove(client.raw) else { fail .NotFound }
+    let done = try conn.objects.insert_client(id, move entry)
+    s.clients.insert(client.raw, move conn)
+    if done is .Err(e) { fail e }
+}
+
+/// Registers an object the server creates for `client` and returns its ID.
+pub fn Server.alloc_object(mut s: Server, client: ClientId, move entry: ObjectEntry) -> u32 fails { ObjectMapError } {
+    let .Some(conn) = s.clients.remove(client.raw) else { fail .NotFound }
+    let done = try conn.objects.alloc_server(move entry)
+    s.clients.insert(client.raw, move conn)
+    match done {
+        .Ok(id) => id
+        .Err(e) => fail e
+    }
+}
+
+/// Forgets an object, returns what it was, and queues `wl_display.delete_id` when the client
+/// allocated the ID and so waits to reuse it.
+pub fn Server.destroy_object(mut s: Server, client: ClientId, id: u32) -> ObjectEntry fails { ObjectMapError } {
+    let .Some(conn) = s.clients.remove(client.raw) else { fail .NotFound }
+    let done = try conn.objects.remove(id)
+    if done is .Ok(_) && ObjectMap.is_client_id(id) && !conn.closing {
+        conn.buf.queue_tx(delete_id_frame(id), [])
+        conn.closing = tx_overrun(conn.buf)
+    }
+    s.clients.insert(client.raw, move conn)
+    match move done {
+        .Ok(entry) => entry
+        .Err(e) => fail e
+    }
+}
+
+/// Reports a fatal protocol violation to `client` with `wl_display.error`, sends what its socket
+/// takes at once, and disconnects it. The next `step` reports `ClientDisconnected`. Does nothing
+/// when the client is already gone.
+pub fn Server.send_protocol_error(mut s: Server, mut poller: std.sys.Poller, client: ClientId, object_id: u32, code: u32, message: str)
+    needs { std.sys.Poll, SocketIo } {
+    let .Some(conn) = s.clients.remove(client.raw) else { return }
+    let w = WireWriter.new()
+    if (try put_display_error(mut w, object_id, code, message)).is_err() {
+        // The text cannot be encoded (interior NUL, too long): the object and code still tell.
+        w.clear()
+        put_display_error(mut w, object_id, code, "") ?? ()
+    }
+    conn.buf.queue_writer(mut w)
+    // Best effort: the client is disconnected whether or not its socket still takes the bytes.
+    conn.buf.flush(conn.fd) ?? ()
+    s.release(mut poller, move conn)
+}
+
+/// Disconnects every client and closes the listener. The caller then removes `socket_path`.
+pub fn Server.close(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo } {
+    let ids = s.clients.keys()
+    for raw in ids {
+        s.disconnect(mut poller, raw)
+    }
+    s.gone.clear()
+    if s.listener_fd >= 0 {
+        std.sys.Poll.deregister(mut poller, s.listener_fd) ?? ()
+        SocketIo.close_fd(s.listener_fd)
+        s.listener_fd = -1
+    }
+}
+
+/// Moves pending disconnects into `out`.
+priv fn Server.report_gone(mut s: Server, mut out: Vec<ServerEvent>) {
+    for client in s.gone {
+        out.push(.ClientDisconnected(client))
+    }
+    s.gone.clear()
+}
+
+/// Sends every client's queue, disconnects the ones that failed, and reports messages still
+/// buffered from earlier turns.
+priv fn Server.settle_clients(mut s: Server, mut poller: std.sys.Poller, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } {
+    let ids = s.clients.keys()
+    for raw in ids {
+        let .Some(conn) = s.clients.remove(raw) else { continue }
+        let state: ConnState = if conn.closing || !send_pending(mut conn, mut poller) { .Lost } else { rx_state(conn.buf) }
+        s.clients.insert(raw, move conn)
+        s.apply(mut poller, ClientId { raw }, state, mut out)
+    }
+}
+
+/// Handles one readiness event of client `raw`.
+priv fn Server.on_client(mut s: Server, mut poller: std.sys.Poller, raw: u64, event: std.sys.PollEvent, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } {
+    let .Some(conn) = s.clients.remove(raw) else { return }
+    let state: ConnState = if event.writable && !send_pending(mut conn, mut poller) {
+        .Lost
+    } else if (event.readable || event.hangup || event.error) && rx_state(conn.buf) is .Idle {
+        receive(mut conn, mut s.rx_scratch, event.hangup || event.error)
+    } else {
+        // A whole message is buffered and was reported this turn. Leaving the rest in the kernel
+        // bounds what a client can make the server hold.
+        .Idle
+    }
+    s.clients.insert(raw, move conn)
+    s.apply(mut poller, ClientId { raw }, state, mut out)
+}
+
+/// Acts on what a client's buffers call for.
+priv fn Server.apply(mut s: Server, mut poller: std.sys.Poller, client: ClientId, state: ConnState, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } {
+    match state {
+        .Idle => ()
+        .Ready(header) => out.push(.MessageReady { client, header })
+        .Violation(message) => s.send_protocol_error(mut poller, client, WL_DISPLAY_ID, WL_DISPLAY_ERROR_INVALID_METHOD, message)
+        .Lost => s.disconnect(mut poller, client.raw)
+    }
+}
+
+/// Accepts until no connection is pending.
+priv fn Server.accept_all(mut s: Server, mut poller: std.sys.Poller, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
+    loop {
+        let next: Option<i32> = try {
+            SocketIo.accept(s.listener_fd)?
+        } catch {
+            e => {
+                if is_aborted(e.kind) {
+                    continue
+                }
+                if !is_exhausted(e.kind) || s.clients.is_empty() {
+                    fail e
+                }
+                // The pending connection keeps the listener ready, so watching it would spin.
+                std.sys.Poll.deregister(mut poller, s.listener_fd)?
+                s.accept_paused_at = .Some(s.clients.len())
+                .None
+            },
+        }
+        let .Some(fd) = next else { break }
+        s.admit(mut poller, fd, mut out)?
+    }
+}
+
+/// Registers an accepted socket as a new client.
+priv fn Server.admit(mut s: Server, mut poller: std.sys.Poller, fd: i32, mut out: Vec<ServerEvent>)
+    needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
+    errdefer SocketIo.close_fd(fd)
+    let id = ClientId { raw: s.next_client_id }
+    std.sys.Poll.register(mut poller, fd, client_token(id), std.sys.Interest.of(.Readable))?
+    s.next_client_id += 1
+    s.clients.insert(id.raw, ClientConn {
+        id,
+        fd,
+        buf: ConnBuf.new(),
+        objects: ObjectMap.with_key(s.object_key),
+        closing: false,
+        watching_tx: false,
+    })
+    out.push(.ClientConnected(id))
+}
+
+/// Watches the listener again once a client has left since accepting ran out of descriptors.
+priv fn Server.resume_accept(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(at) = s.accept_paused_at else { return }
+    if s.clients.len() < at {
+        std.sys.Poll.register(mut poller, s.listener_fd, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        s.accept_paused_at = .None
+    }
+}
+
+/// Disconnects client `raw` if it is still connected.
+priv fn Server.disconnect(mut s: Server, mut poller: std.sys.Poller, raw: u64) needs { std.sys.Poll, SocketIo } {
+    let .Some(conn) = s.clients.remove(raw) else { return }
+    s.release(mut poller, move conn)
+}
+
+/// Closes everything a removed client owned and notes it for `ClientDisconnected`.
+priv fn Server.release(mut s: Server, mut poller: std.sys.Poller, move conn: ClientConn) needs { std.sys.Poll, SocketIo } {
+    // Closing the socket ends its registration too, so a refusal here leaves nothing behind.
+    std.sys.Poll.deregister(mut poller, conn.fd) ?? ()
+    let fds = conn.buf.drain_unclaimed_fds()
+    close_all(fds)
+    SocketIo.close_fd(conn.fd)
+    s.gone.push(conn.id)
+}
+
+/// Sends what `conn` has queued and watches `Writable` only while something is left. Returns
+/// whether the connection is still usable.
+priv fn send_pending(mut conn: ClientConn, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, SocketIo } {
+    try {
+        conn.buf.flush(conn.fd)?
+        let want = conn.buf.has_pending_tx()
+        if want != conn.watching_tx {
+            let readable = std.sys.Interest.of(.Readable)
+            let interest = if want { readable.with(.Writable) } else { readable }
+            std.sys.Poll.modify(mut poller, conn.fd, client_token(conn.id), interest)?
+            conn.watching_tx = want
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads once from `conn`'s socket. `ended` says the poller saw a hangup or an error.
+priv fn receive(mut conn: ClientConn, mut scratch: Vec<u8>, ended: bool) -> ConnState needs { SocketIo } {
+    // `SCM_MAX_FDS` slots; an array length must be a literal.
+    let fds: [i32; 64] = [-1; 64]
+    let step = try {
+        SocketIo.recv_scm(conn.fd, mut scratch.slice_mut(0, RX_CHUNK), mut fds)?
+    } catch {
+        std.sys.IoError { .. } => .Eof,
+    }
+    match step {
+        .Eof => .Lost
+        .WouldBlock => if ended { .Lost } else { .Idle }
+        .Data { bytes, fds: fd_count } => {
+            conn.buf.push_rx(scratch.view_of()[..bytes], fds[..fd_count])
+            if conn.buf.rx_fds_view().len() > MAX_RX_FDS {
+                .Violation("too many file descriptors")
+            } else {
+                rx_state(conn.buf)
+            }
+        }
+    }
+}
+
+/// Whether a whole message is buffered.
+priv fn rx_state(buf: ConnBuf) -> ConnState {
+    let head = try buf.peek_frame()
+    match head {
+        .Ok(.Some(header)) => .Ready(header)
+        .Ok(.None) => .Idle
+        .Err(_) => .Violation("malformed message header")
+    }
+}
+
+/// Whether the client stopped reading and let too much pile up.
+priv fn tx_overrun(buf: ConnBuf) -> bool {
+    buf.pending_tx_bytes() > MAX_TX_BACKLOG || buf.pending_tx_fds() > MAX_TX_FDS
+}
+
+priv fn client_token(id: ClientId) -> std.sys.Token {
+    std.sys.Token { raw: SERVER_TOKEN_BIT | id.raw }
+}
+
+priv fn close_all(fds: Vec<i32>) needs { SocketIo } {
+    for fd in fds {
+        SocketIo.close_fd(fd)
+    }
+}
+
+/// The peer gave up before its connection was accepted.
+priv fn is_aborted(kind: std.sys.IoKind) -> bool {
+    kind is .Other(code) && code == std.os.ECONNABORTED
+}
+
+/// The process or system is out of descriptors or socket memory, which a leaving client relieves.
+priv fn is_exhausted(kind: std.sys.IoKind) -> bool {
+    kind is .Other(code) && (code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM)
+}
+
+priv fn put_display_error(mut w: WireWriter, object_id: u32, code: u32, message: str) fails { WireError } {
+    w.begin_msg(WL_DISPLAY_ID, WL_DISPLAY_EVT_ERROR)
+    w.put_u32(object_id)
+    w.put_u32(code)
+    w.put_str(message)?
+    w.finish_msg()?
+}
+
+/// `wl_display.delete_id(id)`, a fixed 12-byte message.
+priv fn delete_id_frame(id: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12)
+    out.push_u32_le(WL_DISPLAY_ID)
+    out.push_u32_le((12u32 << 16u32) | WL_DISPLAY_EVT_DELETE_ID.to_u32())
+    out.push_u32_le(id)
+    out
+}
