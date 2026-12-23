@@ -1,0 +1,652 @@
+/// Tests for [[WaylandWindow]]: on a live [[Compositor]], then against a scripted host, which is a [[TestPeer]]
+/// at the other end of the wire. Connecting waits for its answers, so it runs in a task of its own.
+namespace bwl
+
+priv const WINDOW_TOKEN: std.sys.Token = std.sys.Token { raw: 7 }
+
+/// The time the live compositor puts on frame callbacks.
+priv const HOST_NOW_MS: u32 = 777
+
+/// The registry and sync callback every client under test creates first.
+priv const HOST_REGISTRY: u32 = 2
+priv const HOST_SYNC: u32 = 3
+
+/// A connected window and the poller that watches it.
+priv linear struct WindowUnderTest {
+    window: WaylandWindow
+    poller: std.sys.Poller
+}
+
+/// The IDs a client gave its objects.
+@derive(Copy)
+priv struct HostView {
+    seat: u32
+    surface: u32
+    shm: u32
+    wm_base: u32
+    xdg: u32
+    toplevel: u32
+    keyboard: u32
+    pointer: u32
+}
+
+/// The IDs of one presented frame.
+@derive(Copy)
+priv struct HostFrame {
+    pool: u32
+    buffer: u32
+    callback: u32
+}
+
+priv fn open_window(path: str, config: ClientWindowConfig) -> WindowUnderTest
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let window = WaylandWindow.connect_path(path, config, mut poller, WINDOW_TOKEN)?
+    WindowUnderTest { window: move window, poller: move poller }
+}
+
+/// [[open_window]] on the socket the environment names.
+priv fn open_window_env(config: ClientWindowConfig) -> WindowUnderTest
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let window = WaylandWindow.connect_env(config, mut poller, WINDOW_TOKEN)?
+    WindowUnderTest { window: move window, poller: move poller }
+}
+
+priv fn close_window(move t: WindowUnderTest) needs { std.sys.Poll, std.sys.Net } {
+    let WindowUnderTest { window, poller } = move t
+    WaylandWindow.close(move window, mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Waits for a window whose host failed the test, and closes it.
+priv fn abandon_opening(move opening: std.tasks.Task<WindowUnderTest, ClientError>) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net } {
+    match move std.tasks.Task.join(move opening) {
+        .Ok(t) => close_window(move t)
+        .Err(_) => ()
+    }
+}
+
+/// Steps the window until it has nothing more to do and returns its events.
+priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    let got: Vec<ClientEvent> = []
+    let out: Vec<ClientEvent> = []
+    for _ in 0..4 {
+        t.window.step(mut t.poller, .Some(0), mut out)?
+        got.append_copy(out)
+    }
+    got
+}
+
+/// Lets compositor and window answer each other until both are quiet. Returns the window's events.
+priv fn exchange(mut c: Compositor, mut host: std.sys.Poller, mut seen: Vec<CompositorEvent>, mut t: WindowUnderTest) -> Vec<ClientEvent>
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys } fails { std.sys.IoError, ClientError } {
+    let got: Vec<ClientEvent> = []
+    let out: Vec<CompositorEvent> = []
+    for _ in 0..4 {
+        for _ in 0..4 {
+            c.step(mut host, .Some(0), HOST_NOW_MS, mut out)?
+            for event in out { seen.push(event.clone()) }
+        }
+        got.append_copy(drain_window(mut t)?)
+    }
+    got
+}
+
+/// Waits until no descriptor or mapping of a memfd called `name` is left. Another test may hold one meanwhile.
+priv fn assert_released(name: str) needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let idle = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut idle) ?? () }
+    let none: Vec<std.sys.PollEvent> = []
+    let tries: u64 = 0
+    while tries < 1000 && (is_open(name)? || is_mapped(name)?) {
+        tries += 1
+        let _ = std.sys.Poll.wait(mut idle, mut none, .Some(10_000_000))?
+    }
+    assert !is_open(name)? && !is_mapped(name)?
+}
+
+/// An opaque picture in which every pixel differs from its neighbours.
+priv fn colourful(width: u32, height: u32, seed: u32) -> PixelCanvas {
+    let canvas = PixelCanvas.new_solid(width, height, 0, 0, 0, 255)
+    for i in 0..canvas.rgba.len() / 4 {
+        let n = i.to_u32() * 7 + seed
+        canvas.rgba[i * 4] = (n & 255).to_u8()
+        canvas.rgba[i * 4 + 1] = ((n >> 3) & 255).to_u8()
+        canvas.rgba[i * 4 + 2] = ((n >> 11) & 255).to_u8()
+    }
+    canvas
+}
+
+priv fn host_accept(listener: std.os.Fd) -> TestPeer needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Unix.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+    TestPeer { sock: std.os.into_raw(move sock), rx: [], fds: [], log: [] }
+}
+
+/// Reads until `done` holds of what the client sent.
+priv fn host_until(mut p: TestPeer, done: (TestPeer) -> bool) needs { std.sys.Poll, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, p.sock, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let waits: u64 = 0
+    while !done(p) {
+        assert waits < 1000
+        waits += 1
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(10_000_000))?
+        let open = peer_read(mut p)?
+        assert open || done(p)
+    }
+}
+
+/// The ID and version the client bound `interface` with, or zeroes.
+priv fn host_bound(p: TestPeer, interface: str) -> (u32, u32) fails { WireError } {
+    for e in p.log {
+        if e.obj == HOST_REGISTRY {
+            let r = WireReader.begin(e.frame, 0, 0)?
+            if bwl.proto.wayland.decode_wl_registry_request(e.opcode, mut r, e.frame, [])? is .Some(.Bind { id, .. }) {
+                if id.interface == interface { return (id.id, id.version) }
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// The client's `wl_surface`, or `0` before it created one.
+priv fn host_surface(p: TestPeer) -> u32 {
+    let (compositor, _) = host_bound(p, "wl_compositor") ?? (0, 0)
+    peer_arg(p, compositor, bwl.proto.wayland.WL_COMPOSITOR_REQ_CREATE_SURFACE, 0) ?? 0
+}
+
+/// Advertises `globals`, named from 1, and answers the sync.
+priv fn host_globals(mut p: TestPeer, globals: [(str, u32)]) needs { std.sys.Poll, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError } {
+    host_until(mut p) { q => peer_count(q, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_REQ_SYNC) == 1 }?
+    peer_send(p) { mut w =>
+        try {
+            for i in 0..globals.len() {
+                bwl.proto.wayland.encode_wl_registry_global(mut w, HOST_REGISTRY, i.to_u32() + 1, globals[i].0, globals[i].1)?
+            }
+            bwl.proto.wayland.encode_wl_callback_done(mut w, HOST_SYNC, 0)?
+            bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, HOST_SYNC)?
+        }
+    }?
+}
+
+/// Sends `keyboard` a keymap in a new memfd called `name`, keeping no copy of it.
+priv fn host_keymap(p: TestPeer, keyboard: u32, name: std.ffi.CStr) needs { std.sys.Net, ScmSys } fails { std.os.Errno } {
+    let memfd = memfd_from_bytes(name, [59, 0], true)?
+    defer std.sys.Net.close_quiet(move memfd)
+    let raw = memfd.borrow().raw_fd()
+    let format = bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_keyboard_keymap(mut w, keyboard, format, raw, 2) }?
+}
+
+/// Plays a compositor with `globals` until the client has acknowledged its first configure, which leaves the
+/// size to it. Before that come a keymap called `keymap` and a ping.
+priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: std.ffi.CStr) -> HostView
+    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    host_globals(mut p, globals)?
+    host_until(mut p) { q => peer_count(q, host_surface(q), bwl.proto.wayland.WL_SURFACE_REQ_COMMIT) == 1 }?
+    let surface = host_surface(p)
+    assert peer_count(p, surface, bwl.proto.wayland.WL_SURFACE_REQ_ATTACH) == 0
+    let (shm, _) = host_bound(p, "wl_shm")?
+    let (seat, _) = host_bound(p, "wl_seat")?
+    let (wm_base, _) = host_bound(p, "xdg_wm_base")?
+    let xdg = peer_arg(p, wm_base, bwl.proto.xdg_shell.XDG_WM_BASE_REQ_GET_XDG_SURFACE, 0)?
+    let toplevel = peer_arg(p, xdg, bwl.proto.xdg_shell.XDG_SURFACE_REQ_GET_TOPLEVEL, 0)?
+
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_capabilities(mut w, seat, 3) }?
+    host_until(mut p) { q => peer_count(q, seat, bwl.proto.wayland.WL_SEAT_REQ_GET_POINTER) == 1 }?
+    let keyboard = peer_arg(p, seat, bwl.proto.wayland.WL_SEAT_REQ_GET_KEYBOARD, 0)?
+    let pointer = peer_arg(p, seat, bwl.proto.wayland.WL_SEAT_REQ_GET_POINTER, 0)?
+    host_keymap(p, keyboard, keymap)?
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.xdg_shell.encode_xdg_wm_base_ping(mut w, wm_base, 41)?
+            bwl.proto.xdg_shell.encode_xdg_toplevel_configure(mut w, toplevel, 0, 0, [])?
+            bwl.proto.xdg_shell.encode_xdg_surface_configure(mut w, xdg, 42)?
+        }
+    }?
+    host_until(mut p) { q => peer_count(q, xdg, bwl.proto.xdg_shell.XDG_SURFACE_REQ_ACK_CONFIGURE) == 1 }?
+    HostView { seat, surface, shm, wm_base, xdg, toplevel, keyboard, pointer }
+}
+
+/// Connects a window to a scripted host of `globals`. Returns the host's end, the IDs, and the window.
+priv fn host_window(dir: std.r#test.TempDir, globals: [(str, u32)], keymap: std.ffi.CStr) -> (TestPeer, HostView, WindowUnderTest)
+    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Poll, std.sys.Net, ScmSys }
+    fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, ClientError } {
+    let path = dir.join("host")?
+    let listener = std.sys.Unix.listen(path, 4)?
+    defer std.sys.Net.close_quiet(move listener)
+    let (p, view, joined) = scope {
+        let opening = fork {
+            provide { std.sys.Unix.Live } { open_window(path, ClientWindowConfig { width: 30, height: 20 })? }
+        }
+        errdefer abandon_opening(move opening)
+        let p = host_accept(listener)?
+        let view = host_handshake(mut p, globals, keymap)?
+        (move p, view, std.tasks.Task.join(move opening))
+    }
+    match move joined {
+        .Ok(t) => (move p, view, move t)
+        .Err(e) => fail e
+    }
+}
+
+/// The newest frame the client presented, read from its requests.
+priv fn host_frame(p: TestPeer, view: HostView) -> HostFrame fails { WireError, std.NotFound } {
+    HostFrame {
+        pool: peer_arg(p, view.shm, bwl.proto.wayland.WL_SHM_REQ_CREATE_POOL, 0)?,
+        buffer: peer_arg(p, view.surface, bwl.proto.wayland.WL_SURFACE_REQ_ATTACH, 0)?,
+        callback: peer_arg(p, view.surface, bwl.proto.wayland.WL_SURFACE_REQ_FRAME, 0)?,
+    }
+}
+
+@timeout(ms: 60000)
+test "client: a window on a live compositor shows exact pixels, gets exact input, and leaves nothing open" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("wl")?
+        {
+            let host = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut host) ?? () }
+            let c = Compositor.bind(path, CompositorConfig { default_window_w: 640, default_window_h: 480 }, mut host)?
+            defer Compositor.close(move c, mut host)
+            let seen: Vec<CompositorEvent> = []
+            let done = std.sync.Atomic.new<bool>(false)
+            let runtime_dir = std.path.parent(path)?
+            let joined = scope {
+                let opening = fork {
+                    defer done.store(true, std.sync.Ordering.Release)
+                    let env = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", runtime_dir.clone()), ("WAYLAND_DISPLAY", "wl")]) ?? std.sys.EnvMap.empty()
+                    provide { std.sys.Unix.Live, std.sys.Env.Fixed(move env) } {
+                        open_window_env(ClientWindowConfig { title: "Viewer", app_id: "bwl.viewer", width: 320, height: 200 })?
+                    }
+                }
+                errdefer abandon_opening(move opening)
+                let out: Vec<CompositorEvent> = []
+                while !done.load(std.sync.Ordering.Acquire) {
+                    c.step(mut host, .Some(1_000_000), HOST_NOW_MS, mut out)?
+                    for event in out { seen.push(event.clone()) }
+                }
+                std.tasks.Task.join(move opening)
+            }
+            let id = {
+                let t = match move joined {
+                    .Ok(opened) => move opened
+                    .Err(e) => fail e
+                }
+                defer close_window(move t)
+                assert t.window.poll_token() == WINDOW_TOKEN && t.window.size() == (640, 480)
+                assert mapped_in(seen).is_empty()
+
+                let first = colourful(320, 200, 1)
+                t.window.present_rgba(first)?
+                let shown = exchange(mut c, mut host, mut seen, mut t)?
+                assert shown == [
+                    ClientEvent.Configured { width: 640, height: 480, serial: 2 },
+                    ClientEvent.Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 },
+                    ClientEvent.FrameDone { time_ms: HOST_NOW_MS },
+                ]
+                let windows = mapped_in(seen)
+                assert windows.len() == 1
+                let id = windows[0]
+                assert seen.contains(.WindowMapped { surface: id, client: ClientId { raw: 1 }, app_id: "bwl.viewer", title: "Viewer" })
+                assert c.capture_window(id, true)?.canvas == first
+
+                c.inject_key(id, 10, 30, true)?
+                c.inject_key(id, 11, 30, false)?
+                c.inject_modifiers(id, ModifierState { depressed: 5, latched: 1, locked: 2, group: 1 })?
+                let (x, y) = (Fixed.from_f64(12.5), Fixed.from_int(34))
+                c.inject_pointer_move(id, 20, x, y)?
+                c.inject_pointer_move(id, 21, y, x)?
+                c.inject_pointer_button(id, 22, 272, true, y, x)?
+                c.inject_pointer_button(id, 23, 272, false, y, x)?
+                c.inject_pointer_scroll(id, 24, Fixed.from_int(-3), Fixed.from_int(15), y, x)?
+                let input = exchange(mut c, mut host, mut seen, mut t)?
+                assert input == [
+                    ClientEvent.Key { time_ms: 10, key: 30, pressed: true },
+                    ClientEvent.Key { time_ms: 11, key: 30, pressed: false },
+                    ClientEvent.Modifiers { depressed: 5, latched: 1, locked: 2, group: 1 },
+                    ClientEvent.PointerEnter { sx: x, sy: y },
+                    ClientEvent.PointerMotion { time_ms: 20, sx: x, sy: y },
+                    ClientEvent.PointerMotion { time_ms: 21, sx: y, sy: x },
+                    ClientEvent.PointerButton { time_ms: 22, button: 272, pressed: true },
+                    ClientEvent.PointerButton { time_ms: 23, button: 272, pressed: false },
+                    ClientEvent.PointerScroll { time_ms: 24, dx: Fixed.from_int(-3), dy: Fixed.from_int(15) },
+                ]
+
+                // Replaced frames go, on both sides: only the shown buffer is left.
+                let objects = t.window.objects.len()
+                let second = colourful(200, 100, 99)
+                for _ in 0..20 {
+                    t.window.present_rgba(first)?
+                    t.window.present_rgba(second)?
+                    let paced = exchange(mut c, mut host, mut seen, mut t)?
+                    assert paced == [ClientEvent.FrameDone { time_ms: HOST_NOW_MS }, ClientEvent.FrameDone { time_ms: HOST_NOW_MS }]
+                }
+                assert c.capture_window(id, true)?.canvas == second
+                assert t.window.objects.len() == objects && t.window.next_id < 30
+                assert c.buffers.len() == 1 && c.pools.is_empty()
+                id
+            }
+            seen.clear()
+            peer_turn(mut c, mut host, mut seen)?
+            let gone = ClientId { raw: 1 }
+            assert seen == [CompositorEvent.WindowUnmapped { surface: id, client: gone }, CompositorEvent.ClientDisconnected(gone)]
+        }
+        assert_released("bwl-client-frame")?
+        assert_released("bwl-keymap")?
+    }
+}
+
+@timeout(ms: 60000)
+test "client: pings are answered, every keymap descriptor is closed, and versions are clamped" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        bwl.ScmSys, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let globals = [("wl_shm", 9u32), ("wl_output", 4), ("wl_seat", 99), ("xdg_wm_base", 99), ("wl_compositor", 99), ("wl_seat", 1)]
+        let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-ping")?
+        defer peer_close(mut p)
+        defer close_window(move t)
+        assert host_bound(p, "wl_compositor")?.1 == 6 && host_bound(p, "wl_shm")?.1 == 1
+        assert host_bound(p, "xdg_wm_base")?.1 == 6 && host_bound(p, "wl_seat")?.1 == 9
+        assert host_bound(p, "wl_output")? == (0, 0)
+        let (pong, ack) = (bwl.proto.xdg_shell.XDG_WM_BASE_REQ_PONG, bwl.proto.xdg_shell.XDG_SURFACE_REQ_ACK_CONFIGURE)
+        assert peer_count(p, view.wm_base, pong) == 1 && peer_arg(p, view.wm_base, pong, 0)? == 41
+        assert peer_arg(p, view.xdg, ack, 0)? == 42
+        // The window alone was left holding the keymap.
+        assert !is_open("bwl-client-keymap-ping")?
+        assert t.window.size() == (30, 20)
+        assert drain_window(mut t)? == [ClientEvent.Configured { width: 0, height: 0, serial: 42 }]
+
+        host_keymap(p, view.keyboard, c"bwl-client-keymap-ping")?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_wm_base_ping(mut w, view.wm_base, 77)?
+                bwl.proto.wayland.encode_wl_keyboard_enter(mut w, view.keyboard, 1, view.surface, [30, 0, 0, 0])?
+                bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, view.keyboard, 25, 600)?
+                bwl.proto.wayland.encode_wl_keyboard_key(mut w, view.keyboard, 2, 5, 31, 1)?
+            }
+        }?
+        assert drain_window(mut t)? == [ClientEvent.Key { time_ms: 5, key: 31, pressed: true }]
+        assert peer_read(mut p)?
+        assert peer_count(p, view.wm_base, pong) == 2 && peer_arg(p, view.wm_base, pong, 0)? == 77
+        assert !is_open("bwl-client-keymap-ping")? && t.window.buf.rx_fds_view().is_empty()
+
+        // The keyboard goes. What was sent to it before is dropped, its keymap closed all the same.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_capabilities(mut w, view.seat, 1) }?
+        host_keymap(p, view.keyboard, c"bwl-client-keymap-ping")?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_keyboard_key(mut w, view.keyboard, 3, 6, 31, 0)?
+                bwl.proto.wayland.encode_wl_pointer_leave(mut w, view.pointer, 4, view.surface)?
+            }
+        }?
+        assert drain_window(mut t)? == [ClientEvent.PointerLeave]
+        assert !is_open("bwl-client-keymap-ping")?
+        assert peer_read(mut p)?
+        assert peer_count(p, view.keyboard, bwl.proto.wayland.WL_KEYBOARD_REQ_RELEASE) == 1
+
+        // It comes back under the ID that was freed.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, view.keyboard)?
+                bwl.proto.wayland.encode_wl_seat_capabilities(mut w, view.seat, 3)?
+            }
+        }?
+        assert drain_window(mut t)?.is_empty()
+        assert peer_read(mut p)?
+        assert peer_count(p, view.seat, bwl.proto.wayland.WL_SEAT_REQ_GET_KEYBOARD) == 2
+        assert peer_arg(p, view.seat, bwl.proto.wayland.WL_SEAT_REQ_GET_KEYBOARD, 0)? == view.keyboard
+    }
+}
+
+@timeout(ms: 60000)
+test "client: frames on an old compositor reuse their IDs, survive a full socket, and share a poller" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        bwl.ScmSys, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let globals = [("wl_compositor", 3u32), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 4)]
+        let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-old")?
+        defer peer_close(mut p)
+        defer close_window(move t)
+        drain_window(mut t)?
+
+        assert (try t.window.present_rgba(PixelCanvas { width: 0, height: 4, rgba: [] })) is .Err(.InvalidFrame { .. })
+        assert (try t.window.present_rgba(PixelCanvas { width: 2, height: 1, rgba: [1, 2, 3, 4] })) is .Err(.InvalidFrame { .. })
+        assert (try t.window.present_rgba(PixelCanvas { width: 65536, height: 65536, rgba: [] })) is .Err(.InvalidFrame { .. })
+
+        // A translucent pixel is shown opaque, as blue, green, red, 255.
+        t.window.present_rgba(PixelCanvas { width: 2, height: 1, rgba: [1, 2, 3, 4, 250, 251, 252, 0] })?
+        host_until(mut p) { q => peer_count(q, view.surface, bwl.proto.wayland.WL_SURFACE_REQ_COMMIT) == 2 }?
+        assert p.fds.len() == 1
+        let pixels = {
+            let memfd = std.os.from_raw(p.fds[0])
+            defer { let _ = std.os.into_raw(move memfd) }
+            std.sys.Fs.mmap_shm_ro_fd(memfd)?
+        }
+        let bytes: [u8; 8] = [0; 8]
+        let copied = pixels.copy_out(0, mut bytes)
+        std.SharedReadMap.close(move pixels)?
+        assert copied == 8 && bytes == [3, 2, 1, 255, 252, 251, 250, 255]
+        let last = host_frame(p, view)?
+        assert peer_count(p, view.surface, bwl.proto.wayland.WL_SURFACE_REQ_DAMAGE) == 1
+        assert peer_count(p, view.surface, bwl.proto.wayland.WL_SURFACE_REQ_DAMAGE_BUFFER) == 0
+        assert peer_count(p, last.pool, bwl.proto.wayland.WL_SHM_POOL_REQ_DESTROY) == 1
+
+        // One poller watches the window's socket and the host's.
+        let shared = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut shared) ?? () }
+        std.sys.Poll.register(mut shared, t.window.sock.borrow().raw_fd(), t.window.poll_token(), std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut shared, p.sock, std.sys.Token { raw: 8 }, std.sys.Interest.of(.Readable))?
+        let ready: Vec<std.sys.PollEvent> = []
+        let out: Vec<ClientEvent> = []
+        let next_id: u32 = 0
+        for round in 0u32..30 {
+            let destroyed = peer_count(p, last.buffer, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY)
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.pool)?
+                    bwl.proto.wayland.encode_wl_callback_done(mut w, last.callback, round)?
+                    bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.callback)?
+                    bwl.proto.wayland.encode_wl_buffer_release(mut w, last.buffer)?
+                }
+            }?
+            let got: Vec<ClientEvent> = []
+            while peer_count(p, last.buffer, bwl.proto.wayland.WL_BUFFER_REQ_DESTROY) == destroyed {
+                let _ = std.sys.Poll.wait(mut shared, mut ready, .Some(1_000_000_000))?
+                for event in ready {
+                    if event.token == t.window.poll_token() {
+                        t.window.step_ready(
+                            mut shared,
+                            ClientPollReady {
+                                readable: event.readable,
+                                writable: event.writable,
+                                hangup: event.hangup || event.error,
+                            },
+                            mut out,
+                        )?
+                        got.append_copy(out)
+                    } else {
+                        assert peer_read(mut p)?
+                    }
+                }
+            }
+            assert got == [ClientEvent.FrameDone { time_ms: round }]
+            peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_delete_id(mut w, WL_DISPLAY_ID, last.buffer) }?
+            assert drain_window(mut t)?.is_empty()
+            t.window.present_rgba(PixelCanvas.new_solid(3, 3, 9, 9, 9, 9))?
+            assert peer_read(mut p)?
+            last = host_frame(p, view)?
+            if round == 0 { next_id = t.window.next_id }
+            assert t.window.next_id == next_id
+        }
+
+        // Version 4 has no `wl_pointer.frame`, so each axis event stands alone.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_pointer_axis(mut w, view.pointer, 5, 0, Fixed { raw: 256 })?
+                bwl.proto.wayland.encode_wl_pointer_axis(mut w, view.pointer, 6, 1, Fixed { raw: -512 })?
+            }
+        }?
+        let zero = Fixed { raw: 0 }
+        assert drain_window(mut t)? == [
+            ClientEvent.PointerScroll { time_ms: 5, dx: zero, dy: Fixed { raw: 256 } },
+            ClientEvent.PointerScroll { time_ms: 6, dx: Fixed { raw: -512 }, dy: zero },
+        ]
+
+        // The host stops reading. What its socket can't take waits, and arrives once it reads again.
+        let commit = bwl.proto.wayland.WL_SURFACE_REQ_COMMIT
+        let before = peer_count(p, view.surface, commit)
+        for _ in 0..500 {
+            t.window.present_rgba(PixelCanvas.new_solid(1, 1, 1, 1, 1, 255))?
+        }
+        assert t.window.buf.has_pending_tx()
+        let turns: u64 = 0
+        while peer_count(p, view.surface, commit) < before + 500 {
+            assert turns < 1000
+            turns += 1
+            assert peer_read(mut p)?
+            for fd in p.fds {
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+            }
+            p.fds.clear()
+            t.window.step(mut t.poller, .Some(10_000_000), mut out)?
+        }
+        assert !t.window.buf.has_pending_tx()
+        assert peer_count(p, view.shm, bwl.proto.wayland.WL_SHM_REQ_CREATE_POOL) == 531
+    }
+}
+
+@timeout(ms: 60000)
+test "client: configures and close requests are reported, and an ended connection says why, once" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        bwl.ScmSys, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let globals = [("wl_compositor", 6u32), ("wl_shm", 2), ("xdg_wm_base", 6), ("wl_seat", 9)]
+        let out: Vec<ClientEvent> = []
+        {
+            let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-end")?
+            defer peer_close(mut p)
+            defer close_window(move t)
+            drain_window(mut t)?
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.xdg_shell.encode_xdg_toplevel_configure_bounds(mut w, view.toplevel, 1000, 900)?
+                    bwl.proto.xdg_shell.encode_xdg_toplevel_configure(mut w, view.toplevel, 700, 0, [4, 0, 0, 0])?
+                    bwl.proto.xdg_shell.encode_xdg_surface_configure(mut w, view.xdg, 43)?
+                    bwl.proto.xdg_shell.encode_xdg_toplevel_close(mut w, view.toplevel)?
+                }
+            }?
+            assert drain_window(mut t)? == [ClientEvent.Configured { width: 700, height: 0, serial: 43 }, ClientEvent.CloseRequested]
+            assert t.window.size() == (700, 20)
+            assert peer_read(mut p)?
+            assert peer_arg(p, view.xdg, bwl.proto.xdg_shell.XDG_SURFACE_REQ_ACK_CONFIGURE, 0)? == 43
+
+            // The error is told even though the host hung up right after it.
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.xdg_shell.encode_xdg_toplevel_close(mut w, view.toplevel)?
+                    bwl.proto.wayland.encode_wl_display_error(mut w, WL_DISPLAY_ID, view.surface, 3, "bad surface")?
+                }
+            }?
+            peer_close(mut p)
+            t.window.present_rgba(PixelCanvas.new_solid(1, 1, 1, 1, 1, 255))?
+            let failed = try t.window.step(mut t.poller, .None, mut out)
+            assert (move failed).err() == .Some(ClientError.Protocol { detail: "object ${view.surface}, error 3: bad surface" })
+            assert out == [ClientEvent.CloseRequested]
+            assert (try t.window.step(mut t.poller, .None, mut out)) is .Err(.Io { .. })
+            assert out.is_empty()
+            assert (try t.window.present_rgba(PixelCanvas.new_solid(1, 1, 1, 1, 1, 255))) is .Err(.Io { .. })
+        }
+        let again = std.r#test.TempDir.with_prefix("bwl-w")?
+        defer std.r#test.TempDir.close_quiet(move again)
+        let (p, _, t) = host_window(again, globals, c"bwl-client-keymap-end")?
+        defer close_window(move t)
+        drain_window(mut t)?
+        peer_close(mut p)
+        t.window.step(mut t.poller, .None, mut out)?
+        assert out == [ClientEvent.Disconnected]
+        assert (try t.window.step(mut t.poller, .None, mut out)) is .Err(.Io { .. })
+    }
+}
+
+@timeout(ms: 60000)
+test "client: connecting fails with its cause and hangs up" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        bwl.ScmSys, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("host")?
+        match move (try open_window(path, ClientWindowConfig {})) {
+            .Ok(t) => {
+                close_window(move t)
+                assert false
+            }
+            .Err(e) => assert e is .Io { .. }
+        }
+
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        for case in [("wl_compositor", "wl_shm", "xdg_wm_base"), ("wl_shm", "wl_compositor", "xdg_wm_base"), ("xdg_wm_base", "wl_compositor", "wl_shm")] {
+            let offered = [(case.1.clone(), 1u32), (case.2.clone(), 1)]
+            let (p, joined) = scope {
+                let opening = fork {
+                    provide { std.sys.Unix.Live } { open_window(path, ClientWindowConfig {})? }
+                }
+                errdefer abandon_opening(move opening)
+                let p = host_accept(listener)?
+                host_globals(mut p, offered)?
+                (move p, std.tasks.Task.join(move opening))
+            }
+            // The client's end is closed.
+            let open = peer_read(mut p) ?? true
+            peer_close(mut p)
+            match move joined {
+                .Ok(t) => {
+                    close_window(move t)
+                    assert false
+                }
+                .Err(e) => assert !open && e == ClientError.MissingGlobal { interface: case.0.clone() }
+            }
+        }
+    }
+}
+
+test "client: the socket path comes from WAYLAND_DISPLAY and XDG_RUNTIME_DIR" {
+    let cases = [
+        ([("WAYLAND_DISPLAY", "/abs/wl"), ("OTHER", "x")], "/abs/wl"),
+        ([("WAYLAND_DISPLAY", "wayland-1"), ("XDG_RUNTIME_DIR", "/run/user/1000")], "/run/user/1000/wayland-1"),
+        ([("WAYLAND_DISPLAY", "wayland-1"), ("OTHER", "x")], ""),
+        ([("WAYLAND_DISPLAY", ""), ("XDG_RUNTIME_DIR", "/run/user/1000")], ""),
+        ([("OTHER", "x"), ("XDG_RUNTIME_DIR", "/run/user/1000")], ""),
+    ]
+    for case in cases {
+        let env = std.sys.EnvMap.from(case.0)?
+        let found = provide { std.sys.Env.Fixed(move env) } { try resolve_wayland_socket() }
+        match found {
+            .Ok(path) => assert path == case.1
+            .Err(e) => assert e == ClientError.MissingDisplay && case.1 == ""
+        }
+    }
+}

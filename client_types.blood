@@ -14,6 +14,14 @@ pub struct ClientWindowConfig {
     pub height: u32 = 800
 }
 
+/// Poll readiness flags passed to [[WaylandWindow.step_ready]] when sharing a `std.sys.Poller`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ClientPollReady {
+    pub readable: bool = false
+    pub writable: bool = false
+    pub hangup: bool = false
+}
+
 /// Input and lifecycle events received by a `WaylandWindow` client from the host compositor.
 @derive(Copy, std.Eq, std.Show)
 pub enum ClientEvent {

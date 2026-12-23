@@ -1,0 +1,771 @@
+/// A Wayland client window without `libwayland-client`: [[WaylandWindow]] connects to any compositor, opens
+/// one `xdg_toplevel`, shows [[PixelCanvas]] frames in it over `wl_shm` and reports input as [[ClientEvent]]s.
+///
+/// The caller loops on [[WaylandWindow.step]], or, when its poller watches other descriptors too, waits
+/// itself and passes the window's readiness to [[WaylandWindow.step_ready]]. `FrameDone` paces
+/// [[WaylandWindow.present_rgba]].
+///
+/// Each presented frame has a memfd, pool, buffer and frame callback of its own. The memfd is closed and the
+/// pool destroyed as soon as they are sent, the buffer when the compositor releases it, and an object ID is
+/// used again only after `wl_display.delete_id`.
+namespace bwl
+
+/// Highest version bound of each global. An older compositor's lower version is taken as it is.
+priv const CLIENT_COMPOSITOR_VERSION: u32 = 6
+priv const CLIENT_SHM_VERSION: u32 = 1
+priv const CLIENT_WM_BASE_VERSION: u32 = 6
+priv const CLIENT_SEAT_VERSION: u32 = 9
+
+/// `wl_surface.damage_buffer` needs this version.
+priv const DAMAGE_BUFFER_SINCE: u32 = 4
+/// `wl_keyboard.release` and `wl_pointer.release` need this version.
+priv const INPUT_RELEASE_SINCE: u32 = 3
+/// From this version on, `wl_pointer.frame` ends each group of pointer events.
+priv const POINTER_FRAME_SINCE: u32 = 5
+
+priv const CLIENT_RX_CHUNK: u64 = 16_384
+
+/// Most chunks read in one turn. The poller reports the rest again.
+priv const CLIENT_RX_ROUNDS: u64 = 64
+
+/// The handshake waits this long at a time, and gives up after this many waits in which nothing arrived
+/// (five seconds) or this many waits in all.
+priv const HANDSHAKE_WAIT_NS: u64 = 100_000_000
+priv const HANDSHAKE_IDLE_WAITS: u64 = 50
+priv const HANDSHAKE_MAX_WAITS: u64 = 4096
+
+/// What an object ID of ours names, as far as its events are concerned.
+@derive(Copy, std.Eq)
+priv enum ClientObjectKind {
+    Display
+    Registry
+    SyncCallback
+    FrameCallback
+    Buffer
+    Seat
+    Keyboard
+    Pointer
+    WmBase
+    XdgSurface
+    Toplevel
+    /// Its events carry no descriptors and mean nothing to us.
+    Inert
+}
+
+@derive(Copy)
+priv struct ClientObject {
+    kind: ClientObjectKind
+    /// Destroyed here. Events sent before the compositor knew still arrive, until its `delete_id`.
+    retired: bool = false
+}
+
+/// An advertised global: its registry name and version.
+@derive(Copy)
+priv struct ClientGlobal {
+    name: u32
+    version: u32
+}
+
+/// The first advertised global of each interface we use.
+@derive(Copy)
+priv struct ClientGlobals {
+    compositor: Option<ClientGlobal> = .None
+    shm: Option<ClientGlobal> = .None
+    wm_base: Option<ClientGlobal> = .None
+    seat: Option<ClientGlobal> = .None
+}
+
+/// A decoded event.
+priv enum HostEvent {
+    Display(bwl.proto.wayland.WlDisplayEvent)
+    Registry(bwl.proto.wayland.WlRegistryEvent)
+    Callback(bwl.proto.wayland.WlCallbackEvent)
+    Buffer(bwl.proto.wayland.WlBufferEvent)
+    Seat(bwl.proto.wayland.WlSeatEvent)
+    Keyboard(bwl.proto.wayland.WlKeyboardEvent)
+    Pointer(bwl.proto.wayland.WlPointerEvent)
+    WmBase(bwl.proto.xdg_shell.XdgWmBaseEvent)
+    XdgSurface(bwl.proto.xdg_shell.XdgSurfaceEvent)
+    Toplevel(bwl.proto.xdg_shell.XdgToplevelEvent)
+}
+
+/// One event and what it takes out of the receive buffer.
+priv struct HostMessage {
+    event: HostEvent
+    bytes: u64
+    fds: u64
+}
+
+/// Scrolling since the last `wl_pointer.frame`.
+@derive(Copy)
+priv struct ScrollDelta {
+    time_ms: u32
+    dx: Fixed
+    dy: Fixed
+}
+
+/// An open toplevel window on some compositor.
+pub linear struct WaylandWindow {
+    priv sock: std.os.Fd
+    priv token: std.sys.Token
+    priv buf: ConnBuf
+    priv rx_scratch: Vec<u8>
+    priv ready_scratch: Vec<std.sys.PollEvent>
+    /// Events the handshake received, for the first step to report.
+    priv early: Vec<ClientEvent>
+    /// Every object the compositor may still send events to. We choose the IDs, so they can't collide.
+    priv objects: Map<u32, ClientObject>
+    /// IDs the compositor is done with.
+    priv free_ids: Vec<u32>
+    priv next_id: u32
+    priv globals: ClientGlobals = ClientGlobals {}
+    priv compositor_version: u32 = 0
+    priv seat_version: u32 = 0
+    // Object IDs, `0` while there is none.
+    priv shm_obj: u32 = 0
+    priv seat_obj: u32 = 0
+    priv surface_obj: u32 = 0
+    priv keyboard_obj: u32 = 0
+    priv pointer_obj: u32 = 0
+    priv width: u32
+    priv height: u32
+    /// The size in the newest `xdg_toplevel.configure`, which `xdg_surface.configure` completes.
+    priv pending_width: u32 = 0
+    priv pending_height: u32 = 0
+    priv scroll: Option<ScrollDelta> = .None
+    /// The registry's first burst of globals is complete.
+    priv synced: bool = false
+    /// The first configure was acknowledged, so buffers may be attached.
+    priv configured: bool = false
+    /// `false` once the connection ended or failed. The poller then no longer watches the socket.
+    priv open: bool = true
+    /// Whether the poller watches the socket for `Writable` too.
+    priv watching_tx: bool = false
+}
+
+/// [[SocketIo]] for one connected socket, from the two services every client operation holds.
+priv layer ClientSocketIo: SocketIo needs { std.sys.Net, ScmSys } {
+    fn listen(path: str, _backlog: i32) -> i32 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+    fn accept(_listener: i32) -> Option<i32> fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> ScmRecvStep fails { std.sys.IoError } {
+        try {
+            let got = scm_recv_raw(fd, mut buf, mut fds)?
+            if got.bytes == 0 { .Eof } else { .Data { bytes: got.bytes, fds: got.fds } }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN {
+                .WouldBlock
+            } else if code == std.os.ECONNRESET {
+                .Eof
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        }
+    }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> ScmSendStep fails { std.sys.IoError } {
+        try {
+            .Sent(scm_send_raw(fd, data, fds)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { .WouldBlock } else { fail std.sys.io_of(code, "") },
+        }
+    }
+    fn peer_pid(_fd: i32) -> i32 { 0 }
+    fn close_fd(fd: i32) {
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+}
+
+/// The socket path the environment names: `WAYLAND_DISPLAY` itself when absolute, else that name inside
+/// `XDG_RUNTIME_DIR`. Fails `MissingDisplay` when a variable this needs is unset or empty.
+pub fn resolve_wayland_socket() -> str needs { std.sys.Env } fails { ClientError } {
+    let .Some(display) = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") else { fail .MissingDisplay }
+    if display.starts_with("/") {
+        return display
+    }
+    let .Some(dir) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { fail .MissingDisplay }
+    std.path.join(dir, display)
+}
+
+/// Opens a window on the compositor listening on `socket_path` and registers the connection in `poller` under
+/// `poll_token`. The window appears with the first presented frame; [[WaylandWindow.size]] is the size to
+/// draw it in. Events that arrived meanwhile, the first `Configured` among them, come from the first step.
+///
+/// Waits for the compositor, up to five seconds at a time without an answer. `poller` is not waited on
+/// before the window is ready, so none of its other events are lost.
+pub fn WaylandWindow.connect_path(socket_path: str, config: ClientWindowConfig, mut poller: std.sys.Poller, poll_token: std.sys.Token) -> WaylandWindow
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    let w = open_connection(socket_path, config, poll_token)?
+    errdefer discard_window(move w)
+    // A poller of its own: waiting on the caller's would swallow its other events.
+    let own = std.sys.Poll.open() catch { e => fail io_error(e) }
+    defer { std.sys.Poll.close(mut own) ?? () }
+    w.watch(mut own)?
+    w.start_registry()?
+    w.await_handshake(mut own) { s => s.synced }?
+    w.create_window(config)?
+    w.await_handshake(mut own) { s => s.configured }?
+    std.sys.Poll.deregister(mut own, w.raw_sock()) ?? ()
+    w.watch(mut poller)?
+    w
+}
+
+/// [[WaylandWindow.connect_path]] to the socket [[resolve_wayland_socket]] finds.
+pub fn WaylandWindow.connect_env(config: ClientWindowConfig, mut poller: std.sys.Poller, poll_token: std.sys.Token) -> WaylandWindow
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    WaylandWindow.connect_path(resolve_wayland_socket()?, config, mut poller, poll_token)?
+}
+
+/// Shows `canvas` as the window's whole content, ignoring its alpha, and asks for a `FrameDone`.
+///
+/// What the socket does not take at once goes out with the next step. A caller that waits on the poller itself
+/// should therefore call [[WaylandWindow.step_ready]], with no readiness, before it waits again. A connection
+/// that broke is reported by the next step, which knows why.
+pub fn WaylandWindow.present_rgba(mut w: WaylandWindow, canvas: PixelCanvas) needs { std.sys.Net, ScmSys } fails { ClientError } {
+    w.check_open()?
+    let size = frame_bytes(canvas)?
+    let (width, height) = (canvas.width.to_i32(), canvas.height.to_i32())
+    let memfd = memfd_from_bytes(c"bwl-client-frame", to_xrgb(canvas.rgba), false) catch {
+        std.os.Errno { code } => fail io_error(std.sys.io_of(code, "")),
+    }
+    let raw = std.os.into_raw(move memfd)
+    let pool = w.new_object(.Inert)
+    let buffer = w.new_object(.Buffer)
+    let callback = w.new_object(.FrameCallback)
+    let (shm, surface, version) = (w.shm_obj, w.surface_obj, w.compositor_version)
+    w.queue() { mut m =>
+        try {
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut m, shm, pool, raw, size)?
+            let format = bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888
+            bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut m, pool, buffer, 0, width, height, width * 4, format)?
+            bwl.proto.wayland.encode_wl_shm_pool_destroy(mut m, pool)?
+            bwl.proto.wayland.encode_wl_surface_attach(mut m, surface, .Some(buffer), 0, 0)?
+            if version >= DAMAGE_BUFFER_SINCE {
+                bwl.proto.wayland.encode_wl_surface_damage_buffer(mut m, surface, 0, 0, width, height)?
+            } else {
+                bwl.proto.wayland.encode_wl_surface_damage(mut m, surface, 0, 0, width, height)?
+            }
+            bwl.proto.wayland.encode_wl_surface_frame(mut m, surface, callback)?
+            bwl.proto.wayland.encode_wl_surface_commit(mut m, surface)?
+        }
+    }?
+    w.retire(pool)
+    let _ = w.flush()
+}
+
+/// Runs one turn: sends what is queued, waits on `poller` up to `timeout_ns` (`.None`: until something
+/// happens) and handles what arrived. `out` is cleared and then holds the turn's events, often none.
+///
+/// Readiness of anything else in `poller` ends the wait but is not reported; use
+/// [[WaylandWindow.step_ready]] to share a poller.
+///
+/// A failure ends the connection, as does the `Disconnected` event. `out` still holds the events that came
+/// before it, and every later call fails.
+pub fn WaylandWindow.step(mut w: WaylandWindow, mut poller: std.sys.Poller, timeout_ns: Option<u64>, mut out: Vec<ClientEvent>)
+    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    out.clear()
+    w.check_open()?
+    // A broken socket ends the wait at once, and the turn after it tells why.
+    let _ = w.flush()
+    w.update_interest(mut poller)?
+    let wait: Option<u64> = if w.early.is_empty() { timeout_ns } else { .Some(0) }
+    let _ = std.sys.Poll.wait(mut poller, mut w.ready_scratch, wait) catch { e => fail io_error(e) }
+    let (readable, writable, hangup) = (false, false, false)
+    for event in w.ready_scratch {
+        if event.token == w.token {
+            readable = readable || event.readable
+            writable = writable || event.writable
+            hangup = hangup || event.hangup || event.error
+        }
+    }
+    w.step_ready(mut poller, ClientPollReady { readable, writable, hangup }, mut out)?
+}
+
+/// One turn without waiting, for a caller that waited on `poller` itself: pass the readiness flags
+/// of the event under [[WaylandWindow.poll_token]] (with `error` folded into `hangup`). Otherwise
+/// behaves identically to [[WaylandWindow.step]].
+pub fn WaylandWindow.step_ready(mut w: WaylandWindow, mut poller: std.sys.Poller, ready: ClientPollReady, mut out: Vec<ClientEvent>)
+    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    out.clear()
+    w.check_open()?
+    out.append_copy(w.early)
+    w.early.clear()
+    let turned = try w.turn(ready.readable || ready.writable, ready.hangup, mut out)
+    if w.open && turned.is_ok() {
+        w.update_interest(mut poller)?
+        return
+    }
+    w.open = false
+    // The socket stays readable at its end, so watching it on would spin.
+    std.sys.Poll.deregister(mut poller, w.raw_sock()) ?? ()
+    if turned is .Err(e) {
+        fail e
+    }
+}
+
+/// The size to draw in: what the compositor last asked for, or the configured size where it leaves the choice.
+pub fn WaylandWindow.size(w: WaylandWindow) -> (u32, u32) {
+    (w.width, w.height)
+}
+
+/// The token the connection is registered under.
+pub fn WaylandWindow.poll_token(w: WaylandWindow) -> std.sys.Token {
+    w.token
+}
+
+/// Disconnects, which closes the window, and releases everything. Frames not yet sent are dropped.
+pub fn WaylandWindow.close(move w: WaylandWindow, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poller, w.raw_sock()) ?? ()
+    discard_window(move w)
+}
+
+/// Closes the socket and every descriptor the window owns.
+priv fn discard_window(move w: WaylandWindow) needs { std.sys.Net } {
+    for fd in w.buf.drain_unclaimed_fds() {
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+    let WaylandWindow { sock, .. } = move w
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// A connected window that has said nothing yet.
+priv fn open_connection(path: str, config: ClientWindowConfig, token: std.sys.Token) -> WaylandWindow
+    needs { std.sys.Unix, std.sys.Net } fails { ClientError } {
+    let sock = std.sys.Unix.connect(path) catch { e => fail io_error(e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_error(e) }
+    let objects: Map<u32, ClientObject> = Map.new()
+    objects.insert(WL_DISPLAY_ID, ClientObject { kind: .Display })
+    WaylandWindow {
+        sock: move sock,
+        token,
+        buf: ConnBuf.new(),
+        rx_scratch: Vec.filled(CLIENT_RX_CHUNK, 0),
+        ready_scratch: [],
+        early: [],
+        objects: move objects,
+        free_ids: [],
+        next_id: WL_DISPLAY_ID + 1,
+        width: config.width,
+        height: config.height,
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> ClientError {
+    .Io { detail: "$e" }
+}
+
+priv fn WaylandWindow.raw_sock(w: WaylandWindow) -> i32 {
+    w.sock.borrow().raw_fd()
+}
+
+priv fn WaylandWindow.check_open(w: WaylandWindow) fails { ClientError } {
+    if !w.open {
+        fail .Io { detail: "the connection has ended" }
+    }
+}
+
+/// Starts watching the socket in `poller`, which must not know it yet.
+priv fn WaylandWindow.watch(mut w: WaylandWindow, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { ClientError } {
+    w.watching_tx = false
+    std.sys.Poll.register(mut poller, w.raw_sock(), w.token, std.sys.Interest.of(.Readable)) catch { e => fail io_error(e) }
+    w.update_interest(mut poller)?
+}
+
+/// Watches `Writable` only while something is left to send.
+priv fn WaylandWindow.update_interest(mut w: WaylandWindow, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { ClientError } {
+    let want = w.buf.has_pending_tx()
+    if want == w.watching_tx {
+        return
+    }
+    let readable = std.sys.Interest.of(.Readable)
+    let interest = if want { readable.with(.Writable) } else { readable }
+    std.sys.Poll.modify(mut poller, w.raw_sock(), w.token, interest) catch { e => fail io_error(e) }
+    w.watching_tx = want
+}
+
+/// Asks for the globals, and for a sign that all of them were sent.
+priv fn WaylandWindow.start_registry(mut w: WaylandWindow) needs { std.sys.Net } fails { ClientError } {
+    let registry = w.new_object(.Registry)
+    let callback = w.new_object(.SyncCallback)
+    w.queue() { mut m =>
+        try {
+            bwl.proto.wayland.encode_wl_display_get_registry(mut m, WL_DISPLAY_ID, registry)?
+            bwl.proto.wayland.encode_wl_display_sync(mut m, WL_DISPLAY_ID, callback)?
+        }
+    }?
+}
+
+/// Binds the globals and creates the window. Its first commit has no buffer and asks for a configure.
+priv fn WaylandWindow.create_window(mut w: WaylandWindow, config: ClientWindowConfig) needs { std.sys.Net } fails { ClientError } {
+    let compositor = w.bind_global(w.globals.compositor, .Inert, bwl.proto.wayland.WL_COMPOSITOR_INTERFACE, CLIENT_COMPOSITOR_VERSION)?
+    let shm = w.bind_global(w.globals.shm, .Inert, bwl.proto.wayland.WL_SHM_INTERFACE, CLIENT_SHM_VERSION)?
+    let wm_base = w.bind_global(w.globals.wm_base, .WmBase, bwl.proto.xdg_shell.XDG_WM_BASE_INTERFACE, CLIENT_WM_BASE_VERSION)?
+    if w.globals.seat is .Some(_) {
+        let seat = w.bind_global(w.globals.seat, .Seat, bwl.proto.wayland.WL_SEAT_INTERFACE, CLIENT_SEAT_VERSION)?
+        w.seat_obj = seat.name
+        w.seat_version = seat.version
+    }
+    w.compositor_version = compositor.version
+    w.shm_obj = shm.name
+    let surface = w.new_object(.Inert)
+    let xdg = w.new_object(.XdgSurface)
+    let toplevel = w.new_object(.Toplevel)
+    w.surface_obj = surface
+    w.queue() { mut m =>
+        try {
+            bwl.proto.wayland.encode_wl_compositor_create_surface(mut m, compositor.name, surface)?
+            bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut m, wm_base.name, xdg, surface)?
+            bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut m, xdg, toplevel)?
+            bwl.proto.xdg_shell.encode_xdg_toplevel_set_title(mut m, toplevel, config.title)?
+            bwl.proto.xdg_shell.encode_xdg_toplevel_set_app_id(mut m, toplevel, config.app_id)?
+            bwl.proto.wayland.encode_wl_surface_commit(mut m, surface)?
+        }
+    }?
+}
+
+/// Binds `global`, in a version both sides know. Answers the new object's ID, as `name`, and that version.
+priv fn WaylandWindow.bind_global(mut w: WaylandWindow, global: Option<ClientGlobal>, kind: ClientObjectKind, interface: str, supported: u32) -> ClientGlobal
+    needs { std.sys.Net } fails { ClientError } {
+    let .Some(found) = global else { fail .MissingGlobal { interface: interface.clone() } }
+    let version = std.num.min(found.version, supported)
+    let id = w.new_object(kind)
+    let registry = WL_DISPLAY_ID + 1
+    w.queue() { mut m =>
+        try bwl.proto.wayland.encode_wl_registry_bind(mut m, registry, found.name, UntypedNewId { interface: interface.clone(), version, id })
+    }?
+    ClientGlobal { name: id, version }
+}
+
+/// Runs turns on `poller` until `done`, keeping the events for the first step.
+priv fn WaylandWindow.await_handshake(mut w: WaylandWindow, mut poller: std.sys.Poller, done: (WaylandWindow) -> bool)
+    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    let kept: Vec<ClientEvent> = []
+    let out: Vec<ClientEvent> = []
+    let idle: u64 = 0
+    for _ in 0..HANDSHAKE_MAX_WAITS {
+        if done(w) {
+            w.early.append_copy(kept)
+            return
+        }
+        w.step(mut poller, .Some(HANDSHAKE_WAIT_NS), mut out)?
+        if !w.open {
+            fail .Io { detail: "the compositor closed the connection during the handshake" }
+        }
+        kept.append_copy(out)
+        if w.ready_scratch.is_empty() && !poller.was_interrupted() {
+            idle += 1
+            if idle == HANDSHAKE_IDLE_WAITS { break }
+        }
+    }
+    fail .Io { detail: "the compositor did not complete the handshake" }
+}
+
+/// Takes an ID for a new object. IDs must reach the compositor in the order they are taken.
+priv fn WaylandWindow.new_object(mut w: WaylandWindow, kind: ClientObjectKind) -> u32 {
+    let id = match w.free_ids.try_pop() {
+        .Some(free) => free
+        .None => {
+            w.next_id += 1
+            w.next_id - 1
+        }
+    }
+    w.objects.insert(id, ClientObject { kind })
+    id
+}
+
+/// Marks `id` as destroyed. The compositor's `delete_id` frees it.
+priv fn WaylandWindow.retire(mut w: WaylandWindow, id: u32) {
+    if w.objects.lookup(id) is .Some(object) {
+        w.objects.insert(id, ClientObject { retired: true, ..object })
+    }
+}
+
+/// Queues the requests `build` writes. The window owns their descriptors from now on, also on failure, which
+/// only a string that has no wire form (a NUL inside, too long) can cause.
+priv fn WaylandWindow.queue(mut w: WaylandWindow, build: (mut WireWriter) -> Result<(), WireError>) needs { std.sys.Net } fails { ClientError } {
+    let m = WireWriter.new()
+    if build(mut m) is .Err(e) {
+        for fd in m.fds {
+            std.sys.Net.close_quiet(move std.os.from_raw(fd))
+        }
+        fail .Protocol { detail: "a request cannot be encoded: $e" }
+    }
+    w.buf.queue_writer(mut m)
+}
+
+/// Sends what the socket takes. Returns whether the connection still takes requests.
+priv fn WaylandWindow.flush(mut w: WaylandWindow) -> bool needs { std.sys.Net, ScmSys } {
+    let fd = w.raw_sock()
+    provide { ClientSocketIo } { (try w.buf.flush(fd)).is_ok() }
+}
+
+/// Sends, receives, handles, and sends the answers. `ended` says the poller saw a hangup.
+priv fn WaylandWindow.turn(mut w: WaylandWindow, ready: bool, ended: bool, mut out: Vec<ClientEvent>)
+    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    let sending = w.flush()
+    if ready || ended || !sending {
+        w.receive(ended || !sending, mut out)?
+    }
+    if w.open && !w.flush() {
+        // What the compositor sent before it hung up, an error perhaps, is still there to read.
+        w.receive(true, mut out)?
+    }
+}
+
+/// Reads and handles what arrived. With `ended`, nothing more will come once the socket is empty.
+priv fn WaylandWindow.receive(mut w: WaylandWindow, ended: bool, mut out: Vec<ClientEvent>)
+    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    // `SCM_MAX_FDS` slots; an array length must be a literal.
+    let fds: [i32; 64] = [-1; 64]
+    let sock = w.raw_sock()
+    let rounds: u64 = 0
+    while ended || rounds < CLIENT_RX_ROUNDS {
+        rounds += 1
+        let step = provide { ClientSocketIo } {
+            SocketIo.recv_scm(sock, mut w.rx_scratch.slice_mut(0, CLIENT_RX_CHUNK), mut fds) catch { e => fail io_error(e) }
+        }
+        match step {
+            .Data { bytes, fds: fd_count } => {
+                w.buf.push_rx(w.rx_scratch.view_of()[..bytes], fds[..fd_count])
+                w.handle_messages(mut out)?
+                if w.buf.rx_fds_view().len() > MAX_RX_FDS {
+                    fail .Protocol { detail: "too many file descriptors" }
+                }
+            }
+            .WouldBlock if !ended => return
+            .WouldBlock | .Eof => {
+                w.open = false
+                out.push(.Disconnected)
+                return
+            }
+        }
+    }
+}
+
+/// Handles every whole message received.
+priv fn WaylandWindow.handle_messages(mut w: WaylandWindow, mut out: Vec<ClientEvent>) needs { std.sys.Net } fails { ClientError } {
+    loop {
+        let head = w.buf.peek_frame() catch { e => fail .Protocol { detail: "malformed message header: $e" } }
+        let .Some(header) = head else { return }
+        let .Some(object) = w.objects.lookup(header.object_id) else {
+            fail .Protocol { detail: "event for unknown object ${header.object_id}" }
+        }
+        if object.kind == .Inert {
+            w.buf.consume_rx(header.size.to_u64(), 0)
+            continue
+        }
+        let decoded = decode_host_event(object.kind, w.buf.rx_bytes_view(), w.buf.rx_fds_view()) catch {
+            e => fail .Protocol { detail: "bad arguments in event ${header.opcode} of object ${header.object_id}: $e" },
+        }
+        let .Some(message) = move decoded else {
+            fail .Protocol { detail: "object ${header.object_id} has no event ${header.opcode}" }
+        }
+        w.buf.consume_rx(message.bytes, message.fds)
+        w.handle_event(header.object_id, object, message.event, mut out)?
+    }
+}
+
+/// Decodes the whole message at the start of `data`; `.None` is an unknown opcode.
+priv fn decode_host_event(kind: ClientObjectKind, data: [u8], fds: [i32]) -> Option<HostMessage> fails { WireError } {
+    let r = WireReader.begin(data, 0, 0)?
+    let opcode = r.header.opcode
+    let event: Option<HostEvent> = match kind {
+        .Display => (bwl.proto.wayland.decode_wl_display_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Display(e) }
+        .Registry => (bwl.proto.wayland.decode_wl_registry_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Registry(e) }
+        .SyncCallback | .FrameCallback => (bwl.proto.wayland.decode_wl_callback_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Callback(e) }
+        .Buffer => (bwl.proto.wayland.decode_wl_buffer_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Buffer(e) }
+        .Seat => (bwl.proto.wayland.decode_wl_seat_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Seat(e) }
+        .Keyboard => (bwl.proto.wayland.decode_wl_keyboard_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Keyboard(e) }
+        .Pointer => (bwl.proto.wayland.decode_wl_pointer_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Pointer(e) }
+        .WmBase => (bwl.proto.xdg_shell.decode_xdg_wm_base_event(opcode, mut r, data, fds)?).map { move e => HostEvent.WmBase(e) }
+        .XdgSurface => (bwl.proto.xdg_shell.decode_xdg_surface_event(opcode, mut r, data, fds)?).map { move e => HostEvent.XdgSurface(e) }
+        .Toplevel => (bwl.proto.xdg_shell.decode_xdg_toplevel_event(opcode, mut r, data, fds)?).map { move e => HostEvent.Toplevel(e) }
+        .Inert => .None
+    }
+    let .Some(found) = move event else { return .None }
+    .Some(HostMessage { event: move found, bytes: r.end_offset(), fds: r.fd_cursor() })
+}
+
+/// Handles one event of object `id`.
+priv fn WaylandWindow.handle_event(mut w: WaylandWindow, id: u32, object: ClientObject, event: HostEvent, mut out: Vec<ClientEvent>)
+    needs { std.sys.Net } fails { ClientError } {
+    if event is .Keyboard(.Keymap { fd, .. }) {
+        // Key codes are passed on raw, so the keymap has no use here.
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+        return
+    }
+    if object.retired {
+        return
+    }
+    match event {
+        .Display(.Error { object_id, code, message }) =>
+            fail .Protocol { detail: "object $object_id, error $code: $message" }
+        .Display(.DeleteId(gone)) => w.recycle(gone)?
+        .Registry(.Global { name, interface, version }) => w.note_global(ClientGlobal { name, version }, interface)
+        .Registry(.GlobalRemove { .. }) => ()
+        .Callback(.Done(data)) => {
+            w.retire(id)
+            if object.kind == .FrameCallback {
+                out.push(.FrameDone { time_ms: data })
+            } else {
+                w.synced = true
+            }
+        }
+        .Buffer(.Release) => {
+            w.queue() { mut m => try bwl.proto.wayland.encode_wl_buffer_destroy(mut m, id) }?
+            w.retire(id)
+        }
+        .Seat(.Capabilities(capabilities)) => w.update_input(capabilities)?
+        .Seat(.Name(_)) => ()
+        .Keyboard(e) => note_keyboard(e, mut out)
+        .Pointer(e) => w.note_pointer(e, mut out)
+        .WmBase(.Ping(serial)) => w.queue() { mut m => try bwl.proto.xdg_shell.encode_xdg_wm_base_pong(mut m, id, serial) }?
+        .XdgSurface(.Configure(serial)) => {
+            w.queue() { mut m => try bwl.proto.xdg_shell.encode_xdg_surface_ack_configure(mut m, id, serial) }?
+            let (width, height) = (w.pending_width, w.pending_height)
+            if width != 0 { w.width = width }
+            if height != 0 { w.height = height }
+            w.configured = true
+            out.push(.Configured { width, height, serial })
+        }
+        .Toplevel(.Configure { width, height, .. }) => {
+            w.pending_width = std.num.max(width, 0).to_u32()
+            w.pending_height = std.num.max(height, 0).to_u32()
+        }
+        .Toplevel(.Close) => out.push(.CloseRequested)
+        .Toplevel(.ConfigureBounds { .. } | .WmCapabilities { .. }) => ()
+    }
+}
+
+/// Handles `wl_display.delete_id`: the compositor forgot `id`, which may now name a new object.
+priv fn WaylandWindow.recycle(mut w: WaylandWindow, id: u32) fails { ClientError } {
+    let .Some(object) = w.objects.lookup(id) else { fail .Protocol { detail: "delete_id for unknown object $id" } }
+    // A compositor may drop a callback that never fired.
+    if !object.retired && object.kind != .FrameCallback {
+        fail .Protocol { detail: "delete_id for live object $id" }
+    }
+    w.objects.remove(id)
+    w.free_ids.push(id)
+}
+
+/// Remembers an advertised global if we use its interface and have none yet.
+priv fn WaylandWindow.note_global(mut w: WaylandWindow, global: ClientGlobal, interface: str) {
+    match interface {
+        "wl_compositor" => w.globals.compositor = .Some(w.globals.compositor ?? global)
+        "wl_shm" => w.globals.shm = .Some(w.globals.shm ?? global)
+        "xdg_wm_base" => w.globals.wm_base = .Some(w.globals.wm_base ?? global)
+        "wl_seat" => w.globals.seat = .Some(w.globals.seat ?? global)
+        _ => ()
+    }
+}
+
+/// Creates or releases the keyboard and pointer as the seat gains or loses them.
+priv fn WaylandWindow.update_input(mut w: WaylandWindow, capabilities: u32) needs { std.sys.Net } fails { ClientError } {
+    let seat = w.seat_obj
+    let has_keyboard = (capabilities & bwl.proto.wayland.WL_SEAT_CAPABILITY_KEYBOARD) != 0
+    if has_keyboard && w.keyboard_obj == 0 {
+        let id = w.new_object(.Keyboard)
+        w.queue() { mut m => try bwl.proto.wayland.encode_wl_seat_get_keyboard(mut m, seat, id) }?
+        w.keyboard_obj = id
+    } else if !has_keyboard && w.keyboard_obj != 0 {
+        let id = w.keyboard_obj
+        if w.seat_version >= INPUT_RELEASE_SINCE {
+            w.queue() { mut m => try bwl.proto.wayland.encode_wl_keyboard_release(mut m, id) }?
+        }
+        w.retire(id)
+        w.keyboard_obj = 0
+    }
+    let has_pointer = (capabilities & bwl.proto.wayland.WL_SEAT_CAPABILITY_POINTER) != 0
+    if has_pointer && w.pointer_obj == 0 {
+        let id = w.new_object(.Pointer)
+        w.queue() { mut m => try bwl.proto.wayland.encode_wl_seat_get_pointer(mut m, seat, id) }?
+        w.pointer_obj = id
+    } else if !has_pointer && w.pointer_obj != 0 {
+        let id = w.pointer_obj
+        if w.seat_version >= INPUT_RELEASE_SINCE {
+            w.queue() { mut m => try bwl.proto.wayland.encode_wl_pointer_release(mut m, id) }?
+        }
+        w.retire(id)
+        w.pointer_obj = 0
+        w.scroll = .None
+    }
+}
+
+priv fn note_keyboard(event: bwl.proto.wayland.WlKeyboardEvent, mut out: Vec<ClientEvent>) {
+    match event {
+        .Key { time, key, state, .. } =>
+            out.push(.Key { time_ms: time, key, pressed: state == bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_PRESSED })
+        .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } =>
+            out.push(.Modifiers { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group })
+        .Keymap { .. } | .Enter { .. } | .Leave { .. } | .RepeatInfo { .. } => ()
+    }
+}
+
+priv fn WaylandWindow.note_pointer(mut w: WaylandWindow, event: bwl.proto.wayland.WlPointerEvent, mut out: Vec<ClientEvent>) {
+    match event {
+        .Enter { surface_x, surface_y, .. } => out.push(.PointerEnter { sx: surface_x, sy: surface_y })
+        .Leave { .. } => out.push(.PointerLeave)
+        .Motion { time, surface_x, surface_y } => out.push(.PointerMotion { time_ms: time, sx: surface_x, sy: surface_y })
+        .Button { time, button, state, .. } =>
+            out.push(.PointerButton { time_ms: time, button, pressed: state == bwl.proto.wayland.WL_POINTER_BUTTON_STATE_PRESSED })
+        .Axis { time, axis, value } => {
+            let zero = Fixed { raw: 0 }
+            let sum = w.scroll ?? ScrollDelta { time_ms: time, dx: zero, dy: zero }
+            sum.time_ms = time
+            if axis == bwl.proto.wayland.WL_POINTER_AXIS_HORIZONTAL_SCROLL {
+                sum.dx = add_fixed(sum.dx, value)
+            } else if axis == bwl.proto.wayland.WL_POINTER_AXIS_VERTICAL_SCROLL {
+                sum.dy = add_fixed(sum.dy, value)
+            }
+            w.scroll = .Some(sum)
+            if w.seat_version < POINTER_FRAME_SINCE {
+                w.end_scroll(mut out)
+            }
+        }
+        .Frame => w.end_scroll(mut out)
+        .AxisSource { .. } | .AxisStop { .. } | .AxisDiscrete { .. } | .AxisValue120 { .. } | .AxisRelativeDirection { .. } | .Warp { .. } => ()
+    }
+}
+
+/// Reports the scrolling gathered so far as one event.
+priv fn WaylandWindow.end_scroll(mut w: WaylandWindow, mut out: Vec<ClientEvent>) {
+    if w.scroll is .Some(sum) {
+        out.push(.PointerScroll { time_ms: sum.time_ms, dx: sum.dx, dy: sum.dy })
+        w.scroll = .None
+    }
+}
+
+/// The sum of two distances the compositor chose, kept within range.
+priv fn add_fixed(a: Fixed, b: Fixed) -> Fixed {
+    let sum = a.raw.to_i64() + b.raw.to_i64()
+    Fixed { raw: std.num.clamp(sum, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() }
+}
+
+/// The byte size of `canvas`, which must have pixels, hold as many as it says, and fit a `wl_shm` pool.
+priv fn frame_bytes(canvas: PixelCanvas) -> i32 fails { ClientError } {
+    let (width, height) = (canvas.width.to_u64(), canvas.height.to_u64())
+    let max = std.i32.MAX.to_u64()
+    if width == 0 || height == 0 || width > max / 4 || height > max / (width * 4) {
+        fail .InvalidFrame { detail: "a frame of $width by $height pixels" }
+    }
+    let size = width * height * 4
+    if canvas.rgba.len() != size {
+        fail .InvalidFrame { detail: "${canvas.rgba.len()} bytes for $width by $height pixels" }
+    }
+    size.to_i32()
+}
+
+/// RGBA bytes as little-endian XRGB8888, opaque.
+priv fn to_xrgb(rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(rgba.len(), 255)
+    for px in 0..rgba.len() / 4 {
+        let i = px * 4
+        out[i] = rgba[i + 2]
+        out[i + 1] = rgba[i + 1]
+        out[i + 2] = rgba[i]
+    }
+    out
+}
