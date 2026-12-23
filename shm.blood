@@ -1,15 +1,16 @@
 /// `wl_shm` pools, buffers and software compositing.
 ///
-/// [[ShmStore]] owns every client's shared memory. A pool is a linear value holding its mapping and
-/// descriptor, so neither can leak: each pool leaves the store through `release_pool`, when it is
-/// destroyed and its last buffer is gone, or when the store closes.
+/// [[ShmStore]] owns every client's shared memory. A pool is a linear value holding its descriptor, which
+/// so cannot leak: each pool leaves the store through `release_pool`, when it is destroyed and its last
+/// buffer is gone, or when the store closes.
 ///
-/// Pixels are read only through [[std.SharedReadMap]], since the client may write them at any time.
+/// Descriptors are read with [[scm_pread_exact]] and never mapped: the client may truncate its file at any
+/// time, which would turn a read of the mapping into `SIGBUS`.
 namespace bwl
 
-/// Largest canvas [[ShmStore.composite_layers]] allocates. Popup positions are the client's, so
+/// Largest canvas [[ShmStore.composite_layers]] allocates, room for 4K twice over. Popup positions are the client's, so
 /// without a limit a client could ask for any size.
-pub const MAX_CANVAS_BYTES: u64 = 1_073_741_824
+pub const MAX_CANVAS_BYTES: u64 = 67_108_864
 
 priv const BYTES_PER_PIXEL: u64 = 4
 
@@ -54,7 +55,7 @@ pub enum ShmError {
     /// No such pool, or the client has already destroyed it.
     PoolNotFound
     BufferNotFound
-    /// The descriptor could not be mapped, or its file is shorter than the pool.
+    /// The descriptor cannot be read, or its file is shorter than the pool, as after the client truncated it.
     MapFailed { detail: str }
 }
 
@@ -89,9 +90,10 @@ pub struct ShmBuffer {
 pub linear struct ShmPool {
     pub id: PoolId
     pub size: u64
-    /// Kept to map the file again on resize; `None` for a pool made from bytes.
+    /// The client's file, or `None` for a pool made from bytes.
     priv fd: Option<std.os.Fd>
-    priv map: std.SharedReadMap
+    /// The contents of a pool without a descriptor; empty for one with.
+    priv bytes: Vec<u8>
     pub destroyed: bool
     pub live_buffers: u32
 }
@@ -130,7 +132,7 @@ pub fn ShmStore.new() -> ShmStore {
     }
 }
 
-/// Unmaps every pool and closes every descriptor.
+/// Frees every pool and closes every descriptor.
 pub fn ShmStore.close(move store: ShmStore) needs { std.sys.Fs } {
     let ShmStore { pools, pool_slots: _, buffers: _, next_id: _ } = move store
     for pool in move pools { release_pool(move pool) }
@@ -138,45 +140,42 @@ pub fn ShmStore.close(move store: ShmStore) needs { std.sys.Fs } {
 
 /// Handles `wl_shm.create_pool`. Takes `fd` whether or not it succeeds.
 pub fn ShmStore.create_pool_fd(mut s: ShmStore, move fd: std.os.Fd, size: i32) -> PoolId
-    needs { std.sys.Fs } fails { ShmError } {
+    needs { std.sys.Fs, ScmSys } fails { ShmError } {
     if size <= 0 {
         std.sys.Fs.close_quiet(move fd)
         fail .InvalidSize
     }
     let bytes = size.to_u64()
-    match move (try map_at_least(fd, bytes)) {
-        .Ok(map) => s.add_pool(bytes, .Some(move fd), move map),
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail e
-        },
+    if (try check_length(fd, bytes)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
     }
+    s.add_pool(bytes, .Some(move fd), [])
 }
 
-/// Makes a pool from a copy of `bytes`, with no descriptor behind it.
+/// Makes a pool of `bytes`, with no descriptor behind it.
 pub fn ShmStore.create_pool_bytes(mut s: ShmStore, move bytes: Vec<u8>) -> PoolId fails { ShmError } {
     if bytes.is_empty() { fail .InvalidSize }
     let size = bytes.len()
-    s.add_pool(size, .None, std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes)))
+    s.add_pool(size, .None, move bytes)
 }
 
 /// Handles `wl_shm_pool.resize`, which may only grow the pool. On failure the pool is unchanged. A
 /// pool made from bytes grows by zeroes.
-pub fn ShmStore.resize_pool(mut s: ShmStore, pool: PoolId, new_size: i32) needs { std.sys.Fs } fails { ShmError } {
+pub fn ShmStore.resize_pool(mut s: ShmStore, pool: PoolId, new_size: i32) needs { ScmSys } fails { ShmError } {
     let slot = s.live_slot(pool)?
     let old_size = s.pools[slot].size
     if new_size < 0 || new_size.to_u64() < old_size { fail .ShrinkNotAllowed }
     let size = new_size.to_u64()
     if size == old_size { return }
-    let map = match s.pools[slot].fd {
-        .Some(fd) => map_at_least(fd, size)?,
-        .None => grown_snapshot(s.pools[slot].map, size),
+    match s.pools[slot].fd {
+        .Some(fd) => check_length(fd, size)?,
+        .None => s.pools[slot].bytes.resize_u8(size, 0),
     }
-    unmap(std.mem.replace(mut s.pools[slot].map, move map))
     s.pools[slot].size = size
 }
 
-/// Handles `wl_shm_pool.destroy`. The memory stays mapped until the pool's last buffer is destroyed.
+/// Handles `wl_shm_pool.destroy`. The memory stays readable until the pool's last buffer is destroyed.
 pub fn ShmStore.destroy_pool(mut s: ShmStore, pool: PoolId) needs { std.sys.Fs } fails { ShmError } {
     let slot = s.live_slot(pool)?
     s.pools[slot].destroyed = true
@@ -244,14 +243,14 @@ pub fn PixelCanvas.new_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8
 }
 
 /// Draws `buf` over `canvas` with its top-left corner at `(dst_x, dst_y)`, dropping what falls
-/// outside.
+/// outside. Fails `MapFailed`, with part of the rows drawn, when the client has truncated its file.
 pub fn ShmStore.blit_buffer(
     s: ShmStore,
     buf: BufferId,
     mut canvas: PixelCanvas,
     dst_x: i32,
     dst_y: i32,
-) fails { ShmError } {
+) needs { ScmSys } fails { ShmError } {
     let .Some(b) = s.get_buffer(buf) else { fail .BufferNotFound }
     if canvas.rgba.len() != canvas_bytes(canvas.width, canvas.height) { fail .InvalidDimensions }
     let (src_x, at_x, cols) = clip(dst_x, b.width, canvas.width)
@@ -259,15 +258,18 @@ pub fn ShmStore.blit_buffer(
     if cols == 0 || rows == 0 { return }
     let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
     let row_bytes = cols * BYTES_PER_PIXEL
-    let row: Vec<u8> = Vec.filled(row_bytes, 0)
+    // Only a pool with a descriptor needs somewhere to read a row into.
+    let row: Vec<u8> = if s.pools[slot].fd is .Some(_) { Vec.filled(row_bytes, 0) } else { [] }
     for y in 0..rows {
         let from = b.offset + (src_y + y) * b.stride.to_u64() + src_x * BYTES_PER_PIXEL
-        if s.pools[slot].map.copy_out(from, mut row) != row_bytes { fail .OutOfBounds }
         let to = ((at_y + y) * canvas.width.to_u64() + at_x) * BYTES_PER_PIXEL
         let dst: [u8] = canvas.rgba.slice_mut(to, to + row_bytes)
-        match b.format {
-            .Xrgb8888 => copy_opaque_row(row.view_of(), mut dst),
-            .Argb8888 => blend_row(row.view_of(), mut dst),
+        match s.pools[slot].fd {
+            .Some(fd) => {
+                read_file(fd, mut row, from)?
+                draw_row(b.format, row.view_of(), mut dst)
+            },
+            .None => draw_row(b.format, s.pools[slot].bytes.view_range(from, from + row_bytes), mut dst),
         }
     }
 }
@@ -278,7 +280,7 @@ pub fn ShmStore.composite_layers(
     width: u32,
     height: u32,
     layers: [CompositeItem],
-) -> PixelCanvas fails { ShmError } {
+) -> PixelCanvas needs { ScmSys } fails { ShmError } {
     if width.to_u64() * height.to_u64() > MAX_CANVAS_BYTES / BYTES_PER_PIXEL { fail .InvalidDimensions }
     let canvas = PixelCanvas.new_transparent(width, height)
     for layer in layers {
@@ -322,11 +324,11 @@ priv fn ShmStore.add_pool(
     mut s: ShmStore,
     size: u64,
     move fd: Option<std.os.Fd>,
-    move map: std.SharedReadMap,
+    move bytes: Vec<u8>,
 ) -> PoolId {
     let id = PoolId { raw: s.take_id() }
     s.pool_slots.insert(id.raw, s.pools.len())
-    s.pools.push_linear(ShmPool { id, size, fd: move fd, map: move map, destroyed: false, live_buffers: 0 })
+    s.pools.push_linear(ShmPool { id, size, fd: move fd, bytes: move bytes, destroyed: false, live_buffers: 0 })
     id
 }
 
@@ -350,35 +352,27 @@ priv fn ShmStore.release_if_unused(mut s: ShmStore, slot: u64) needs { std.sys.F
 }
 
 priv fn release_pool(move pool: ShmPool) needs { std.sys.Fs } {
-    let ShmPool { id: _, size: _, fd, map, destroyed: _, live_buffers: _ } = move pool
-    unmap(move map)
+    let ShmPool { id: _, size: _, fd, bytes: _, destroyed: _, live_buffers: _ } = move pool
     match move fd {
         .Some(f) => std.sys.Fs.close_quiet(move f),
         .None => {},
     }
 }
 
-/// `munmap` fails only for a range that was never mapped, so there is nothing to report.
-priv fn unmap(move map: std.SharedReadMap) {
-    let _ = (try std.SharedReadMap.close(move map)).ok()
+/// Checks that `fd`'s file holds at least `size` bytes, by reading the last of them.
+priv fn check_length(fd: std.os.Fd, size: u64) needs { ScmSys } fails { ShmError } {
+    let last: [u8; 1] = [0]
+    read_file(fd, mut last, size - 1)?
 }
 
-/// Maps `fd`'s whole file, which must hold at least `size` bytes.
-priv fn map_at_least(fd: std.os.Fd, size: u64) -> std.SharedReadMap needs { std.sys.Fs } fails { ShmError } {
-    let map = std.sys.Fs.mmap_shm_ro_fd(fd) catch { e => fail .MapFailed { detail: "$e" } }
-    let len = map.len()
-    if len < size {
-        unmap(move map)
-        fail .MapFailed { detail: "the pool is $size bytes but its file only $len" }
+/// Fills `into` from offset `from` of `fd`'s file.
+priv fn read_file(fd: std.os.Fd, mut into: [u8], from: u64) needs { ScmSys } fails { ShmError } {
+    scm_pread_exact(fd.borrow().raw_fd(), mut into, from) catch {
+        // What `scm_pread_exact` reports for the end of the file.
+        std.os.Errno { code } => fail .MapFailed {
+            detail: if code == std.os.EIO { "the file ends before byte ${from + into.len()} of its pool" } else { "${std.sys.io_of(code, "")}" },
+        },
     }
-    map
-}
-
-/// A copy of `old` followed by zeroes up to `size`.
-priv fn grown_snapshot(old: std.SharedReadMap, size: u64) -> std.SharedReadMap {
-    let bytes: Vec<u8> = Vec.filled(size, 0)
-    old.copy_out(0, mut bytes.slice_mut(0, old.len()))
-    std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes))
 }
 
 priv fn canvas_bytes(width: u32, height: u32) -> u64 {
@@ -392,6 +386,14 @@ priv fn clip(at: i32, len: u32, limit: u32) -> (u64, u64, u64) {
     let end = std.num.min(at.to_i64() + len.to_i64(), limit.to_i64())
     if end <= first { return (0, 0, 0) }
     ((first - at.to_i64()).to_u64(), first.to_u64(), (end - first).to_u64())
+}
+
+/// Draws the pixels `src` of a buffer over the canvas pixels `dst`.
+priv fn draw_row(format: ShmFormat, src: [u8], mut dst: [u8]) {
+    match format {
+        .Xrgb8888 => copy_opaque_row(src, mut dst),
+        .Argb8888 => blend_row(src, mut dst),
+    }
 }
 
 priv fn copy_opaque_row(src: [u8], mut dst: [u8]) {

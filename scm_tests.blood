@@ -42,3 +42,32 @@ test "scm_rights transfers a sealed memfd across an AF_UNIX socketpair and mmap_
         }
     }
 }
+
+test "scm_pread_exact reads at an offset, and reports the end of the file as EIO" {
+    provide { std.os.Libc, bwl.ScmSys } {
+        let memfd = memfd_from_bytes(c"bwl-test-pread", [1, 2, 3, 4, 5], false)?
+        defer std.os.close_quiet(move memfd)
+        let raw = memfd.borrow().raw_fd()
+        let into: [u8; 3] = [0; 3]
+        scm_pread_exact(raw, mut into, 2)?
+        assert into == [3, 4, 5]
+        assert (try scm_pread_exact(raw, mut into, 3)) is .Err(std.os.Errno { code }) && code == std.os.EIO
+        assert (try scm_pread_exact(-1, mut into, 0)).is_err()
+    }
+}
+
+test "scm_pipe_nonblock carries bytes one way, does not wait, and ends with its writer" {
+    provide { std.sys.SystemFs, std.os.Libc, bwl.ScmSys } {
+        let (read_end, write_end) = scm_pipe_nonblock()?
+        defer std.os.close_quiet(move read_end)
+        let got = std.bytes.Bytes.new()
+        {
+            defer std.os.close_quiet(move write_end)
+            assert (try std.sys.Fs.read_some(read_end, mut got)) is .Err(e) && e.kind is .WouldBlock
+            std.sys.Fs.write_all(write_end, [7, 8])?
+        }
+        assert std.sys.Fs.read_some(read_end, mut got)? == 2
+        assert std.sys.Fs.read_some(read_end, mut got)? == 0
+        assert std.bytes.eq(got.view_of(), [7, 8])
+    }
+}

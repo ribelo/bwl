@@ -15,11 +15,19 @@ namespace bwl
 /// The globals' registry names are their positions here, from 1.
 priv const GLOBAL_COUNT: u32 = 8
 
+priv const NS_PER_MS: u64 = 1_000_000
+
 /// Marks the poll tokens of clipboard transfers. Client tokens stay below it.
 priv const TRANSFER_TOKEN_BASE: u64 = 0xC000_0000_0000_0000u64
 
 /// A pipe reported writable has room for at least one page.
 priv const TRANSFER_CHUNK: u64 = 4096
+
+/// Most bytes [[Compositor.read_client_clipboard]] takes from a client.
+priv const MAX_CLIPBOARD_READ: u64 = 16_777_216
+
+/// Longest [[Compositor.read_client_clipboard]] waits for the pipe before it serves the clients again.
+priv const CLIPBOARD_WAIT_NS: u64 = 2_000_000
 
 /// Most unfinished clipboard transfers one client may have.
 priv const MAX_CLIENT_TRANSFERS: u64 = 64
@@ -170,6 +178,12 @@ pub linear struct Compositor {
     /// The time of the last step.
     priv now_ms: u32
     priv events: Vec<ServerEvent>
+    /// Surfaces whose frame callbacks wait for `CompositorConfig.frame_interval_ms` to pass.
+    priv frame_queue: Vec<SurfaceId>
+    /// When each surface's frame callbacks last fired, by `SurfaceId`.
+    priv frame_times: Map<u64, u32>
+    /// What happened during [[Compositor.read_client_clipboard]], for the next step to report.
+    priv backlog: Vec<CompositorEvent>
 }
 
 /// Listens on `path`, an absolute socket path that must not exist yet. Clients reach it with
@@ -197,28 +211,45 @@ pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.
         selection_gen: 0,
         now_ms: 0,
         events: [],
+        frame_queue: [],
+        frame_times: Map.new(),
+        backlog: [],
     }
 }
 
 /// Runs one turn: sends what is queued, waits up to `timeout_ns` (`.None`: until something happens), and
 /// handles what arrived. `out` is cleared and then holds the turn's events, often none. `now_ms` is the
-/// timestamp clients get with their frame callbacks.
+/// timestamp clients get with their frame callbacks, and the clock that paces those.
+///
+/// The wait ends early, perhaps without an event, when frame callbacks are due before the timeout. The next
+/// step sends them, so the caller only has to call again with the time it is then.
 ///
 /// Fails only when the poller or the listening socket does; the events gathered until then are in `out`,
 /// and calling again is safe.
 pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
     needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
     out.clear()
+    out.append_move(std.mem.replace(mut c.backlog, []))
+    c.turn(mut poller, if out.is_empty() { timeout_ns } else { .Some(0) }, now_ms, mut out)?
+}
+
+/// Does the work of [[Compositor.step]], adding the events to `out`.
+priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
     c.now_ms = now_ms
+    for surface in std.mem.replace(mut c.frame_queue, []) {
+        c.fire_surface_frames(surface)
+    }
     let events = std.mem.replace(mut c.events, [])
-    let stepped = try c.server.step(mut poller, timeout_ns, mut events)
+    let stepped = try c.server.step(mut poller, c.until_next_frame(timeout_ns), mut events)
     for event in events {
         match event {
             .ClientConnected(client) => out.push(.ClientConnected(client))
             .ClientDisconnected(client) => c.forget_client(mut poller, client, mut out)
             .MessageReady { client, .. } => c.pump_client(mut poller, client, mut out)
             .External(ready) => {
-                if !c.advance_transfer(mut poller, ready) {
+                // A descriptor nobody has served yet is ready again in every turn of a clipboard read.
+                if !c.advance_transfer(mut poller, ready) && !out.contains(.External(ready)) {
                     out.push(.External(ready))
                 }
             }
@@ -298,6 +329,34 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
 /// all of them, so it is larger than the root surface when one sticks out; `(origin_x, origin_y)` is the
 /// canvas's top-left corner seen from the root surface's, and never positive.
 pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popups: bool) -> CapturedWindow
+    needs { ScmSys } fails { CompositorError } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
+    let (items, bounds) = c.window_items(surface, include_popups)?
+    let WindowBounds { origin_x, origin_y, width, height } = bounds
+    try {
+        // Checked before moving the layers: within the limit, no moved coordinate can overflow.
+        if width.to_u64() * height.to_u64() > MAX_CANVAS_PIXELS {
+            fail ShmError.InvalidDimensions
+        }
+        for item in mut items {
+            item.x -= origin_x
+            item.y -= origin_y
+        }
+        let canvas = c.shm.composite_layers(width, height, items)?
+        CapturedWindow { surface_id: surface, damage_seq: rec.damage_seq, origin_x, origin_y, canvas: move canvas }
+    } catch {
+        e => fail CompositorError.Shm { detail: "$e" },
+    }
+}
+
+/// Where the canvas of [[Compositor.capture_window]] would lie and how large it would be, without drawing it.
+/// A window too large to capture has bounds all the same.
+pub fn Compositor.window_bounds(c: Compositor, surface: SurfaceId, include_popups: bool) -> WindowBounds fails { CompositorError } {
+    c.window_items(surface, include_popups)?.1
+}
+
+/// The layers of a toplevel, bottom first and placed from its root's corner in buffer pixels, and their bounds.
+priv fn Compositor.window_items(c: Compositor, surface: SurfaceId, include_popups: bool) -> (Vec<CompositeItem>, WindowBounds)
     fails { CompositorError } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
@@ -315,17 +374,8 @@ pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popu
         }
     }
     try {
-        let (left, top, width, height) = c.shm.composite_window_bounds(root_buffer.width, root_buffer.height, items)?
-        // Checked before moving the layers: within the limit, no moved coordinate can overflow.
-        if width.to_u64() * height.to_u64() > MAX_CANVAS_PIXELS {
-            fail ShmError.InvalidDimensions
-        }
-        for item in mut items {
-            item.x -= left
-            item.y -= top
-        }
-        let canvas = c.shm.composite_layers(width, height, items)?
-        CapturedWindow { surface_id: surface, damage_seq: rec.damage_seq, origin_x: left, origin_y: top, canvas: move canvas }
+        let (origin_x, origin_y, width, height) = c.shm.composite_window_bounds(root_buffer.width, root_buffer.height, items)?
+        (move items, WindowBounds { origin_x, origin_y, width, height })
     } catch {
         e => fail CompositorError.Shm { detail: "$e" },
     }
@@ -404,6 +454,71 @@ pub fn Compositor.set_clipboard(mut c: Compositor, mime: str, move data: Vec<u8>
 /// selection.
 pub fn Compositor.get_clipboard(c: Compositor, mime: str) -> Option<view Vec<u8>> {
     c.seat.get_compositor_clipboard(mime)
+}
+
+/// The selection's bytes as `mime`, whoever owns it, or `.None` when it is not offered in that type.
+///
+/// A client that owns it is asked for them and has `timeout_ms` to write them all and close its end. What has
+/// arrived by then is the result, so a slow client's may be cut short, as may one of over 16 MiB. The
+/// compositor goes on serving its clients meanwhile. The next step reports what happened.
+pub fn Compositor.read_client_clipboard(mut c: Compositor, mut poller: std.sys.Poller, mime: str, timeout_ms: u32) -> Option<std.bytes.Bytes>
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo } fails { CompositorError } {
+    let .Some(source) = c.seat.client_selection() else {
+        let .Some(held) = c.get_clipboard(mime) else { return .None }
+        return .Some(std.bytes.Bytes.from_vec(held.to_owned()))
+    }
+    if !source.mime_types.contains(mime) { return .None }
+    let (read_end, write_end) = scm_pipe_nonblock() catch { e => fail .Io { detail: "$e" } }
+    defer std.sys.Net.close_quiet(move read_end)
+    // Clients expect a pipe that waits for its reader. Many would stop at the first full one that does not.
+    if (try std.sys.Net.set_nonblocking(write_end, false)) is .Err(e) {
+        std.sys.Net.close_quiet(move write_end)
+        fail .Io { detail: "$e" }
+    }
+    // The connection closes our copy as soon as it is sent, or when the client is gone.
+    let raw = std.os.into_raw(move write_end)
+    c.emit(ClientId { raw: source.client_id }) { mut w =>
+        try bwl.proto.wayland.encode_wl_data_source_send(mut w, source.source_obj, mime, raw)
+    }
+    let data = c.collect_pipe(mut poller, read_end, timeout_ms) catch { e => fail .Io { detail: "$e" } }
+    .Some(move data)
+}
+
+/// Reads `pipe` until its writers are gone, `timeout_ms` passed or [[MAX_CLIPBOARD_READ]] is reached, taking
+/// turns with the clients.
+priv fn Compositor.collect_pipe(mut c: Compositor, mut poller: std.sys.Poller, pipe: std.os.Fd, timeout_ms: u32) -> std.bytes.Bytes
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo } fails { std.sys.IoError } {
+    // Waiting apart from `poller` keeps a ready descriptor of the caller's from turning this into a busy loop.
+    let idle = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut idle) ?? () }
+    std.sys.Poll.register(mut idle, pipe.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    let (start, start_ms) = (std.sys.Clock.now(), c.now_ms)
+    let limit = timeout_ms.to_u64() * NS_PER_MS
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        let now_ms = start_ms.wrapping_add((elapsed / NS_PER_MS & 0xffff_ffff).to_u32())
+        let seen = std.mem.replace(mut c.backlog, [])
+        let turned = try c.turn(mut poller, .Some(0), now_ms, mut seen)
+        c.backlog = move seen
+        if turned is .Err(e) { fail e }
+        if drain_pipe(pipe, mut data)? || elapsed >= limit { return data }
+        let _ = std.sys.Poll.wait(mut idle, mut ready, .Some(std.num.min(limit - elapsed, CLIPBOARD_WAIT_NS)))?
+    }
+}
+
+/// Moves what `pipe` holds into `into`. Returns whether there is no more to come, or no more is wanted.
+priv fn drain_pipe(pipe: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        while into.len() < MAX_CLIPBOARD_READ {
+            if std.sys.Fs.read_some(pipe, mut into)? == 0 { return true }
+        }
+        into.truncate(MAX_CLIPBOARD_READ)
+        true
+    } catch {
+        e => if e.kind is .WouldBlock { false } else { fail e },
+    }
 }
 
 /// The types the selection is offered in, whoever owns it.
@@ -746,7 +861,7 @@ priv fn Compositor.on_compositor(mut c: Compositor, at: Target, q: bwl.proto.way
     }
 }
 
-priv fn Compositor.on_shm(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmRequest) needs { std.sys.Fs } fails { Fault } {
+priv fn Compositor.on_shm(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmRequest) needs { std.sys.Fs, ScmSys } fails { Fault } {
     match q {
         .CreatePool { id, fd, size } => {
             let made = try c.shm.create_pool_fd(move std.os.from_raw(fd), size)
@@ -763,7 +878,7 @@ priv fn Compositor.on_shm(mut c: Compositor, at: Target, q: bwl.proto.wayland.Wl
     }
 }
 
-priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmPoolRequest) needs { std.sys.Fs } fails { Fault } {
+priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmPoolRequest) needs { std.sys.Fs, ScmSys } fails { Fault } {
     let pool = PoolId { raw: at.tag }
     match q {
         .CreateBuffer { id, offset, width, height, stride, format } => {
@@ -1070,21 +1185,51 @@ priv fn Compositor.enter_outputs(mut c: Compositor, rec: SurfaceRec) needs { Soc
     }
 }
 
-/// Fires the frame callbacks of `surface` and of the sub-surfaces its commit applied.
+/// Fires the frame callbacks of `surface` and of the sub-surfaces its commit applied, or puts them off until
+/// they are due.
 priv fn Compositor.fire_frames(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
     let todo: Vec<SurfaceId> = [surface]
     while todo.try_pop() is .Some(id) {
         if c.surfaces.get_view(id) is .Some(state) {
             surface_push_children(state, mut todo)
         }
-        let due = c.surfaces.take_frame_callbacks(id)
-        if due.is_empty() { continue }
-        if c.recs.lookup(id.raw) is .Some(rec) {
-            for callback in due {
-                c.finish_callback(rec.client, callback, c.now_ms)
-            }
-        }
+        c.fire_surface_frames(id)
     }
+}
+
+/// Fires the committed frame callbacks of `surface` alone, unless its last ones are too recent.
+priv fn Compositor.fire_surface_frames(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
+    let waiting = match c.surfaces.get_view(surface) {
+        .Some(state) => !state.frame_callbacks.is_empty()
+        .None => false
+    }
+    if !waiting { return }
+    let .Some(rec) = c.recs.lookup(surface.raw) else { return }
+    if c.frame_delay_ms(surface) > 0 {
+        if !c.frame_queue.contains(surface) { c.frame_queue.push(surface) }
+        return
+    }
+    c.frame_times.insert(surface.raw, c.now_ms)
+    for callback in c.surfaces.take_frame_callbacks(surface) {
+        c.finish_callback(rec.client, callback, c.now_ms)
+    }
+}
+
+/// How long the next frame callbacks of `surface` still have to wait. The first ones never do, and neither do any
+/// after the caller's clock went back.
+priv fn Compositor.frame_delay_ms(c: Compositor, surface: SurfaceId) -> u32 {
+    let .Some(last) = c.frame_times.lookup(surface.raw) else { return 0 }
+    c.config.frame_interval_ms.saturating_sub(c.now_ms.wrapping_sub(last))
+}
+
+/// `timeout_ns`, or less when a frame callback is due before.
+priv fn Compositor.until_next_frame(c: Compositor, timeout_ns: Option<u64>) -> Option<u64> {
+    let wait = timeout_ns
+    for surface in c.frame_queue {
+        let delay = c.frame_delay_ms(surface).to_u64() * NS_PER_MS
+        wait = .Some(std.num.min(wait ?? delay, delay))
+    }
+    wait
 }
 
 /// Sends the role's size and an `xdg_surface.configure` to be acknowledged. `initial` adds what a client
@@ -1164,6 +1309,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
     }
     released.append_move(c.surfaces.take_orphaned_buffers())
     c.recs.remove(surface.raw)
+    c.frame_times.remove(surface.raw)
     c.release_buffers(released)
     for callback in callbacks {
         c.finish_callback(rec.client, callback, c.now_ms)

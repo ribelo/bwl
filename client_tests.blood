@@ -4,7 +4,7 @@ namespace bwl
 
 priv const WINDOW_TOKEN: std.sys.Token = std.sys.Token { raw: 7 }
 
-/// The time the live compositor puts on frame callbacks.
+/// The time the live compositor puts on frame callbacks. It stands still, so callbacks must not be paced.
 priv const HOST_NOW_MS: u32 = 777
 
 /// The registry and sync callback every client under test creates first.
@@ -258,7 +258,7 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
         {
             let host = std.sys.Poll.open()?
             defer { std.sys.Poll.close(mut host) ?? () }
-            let c = Compositor.bind(path, CompositorConfig { default_window_w: 640, default_window_h: 480 }, mut host)?
+            let c = Compositor.bind(path, CompositorConfig { default_window_w: 640, default_window_h: 480, frame_interval_ms: 0 }, mut host)?
             defer Compositor.close(move c, mut host)
             let seen: Vec<CompositorEvent> = []
             let done = std.sync.Atomic.new<bool>(false)
@@ -349,7 +349,7 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
 }
 
 @timeout(ms: 60000)
-test "client: pings are answered, every keymap descriptor is closed, and versions are clamped" {
+test "client: pings are answered, losing the keyboard is reported, every keymap descriptor is closed, and versions are clamped" {
     provide {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
         bwl.ScmSys, std.tasks.PoolTasks
@@ -378,9 +378,10 @@ test "client: pings are answered, every keymap descriptor is closed, and version
                 bwl.proto.wayland.encode_wl_keyboard_enter(mut w, view.keyboard, 1, view.surface, [30, 0, 0, 0])?
                 bwl.proto.wayland.encode_wl_keyboard_repeat_info(mut w, view.keyboard, 25, 600)?
                 bwl.proto.wayland.encode_wl_keyboard_key(mut w, view.keyboard, 2, 5, 31, 1)?
+                bwl.proto.wayland.encode_wl_keyboard_leave(mut w, view.keyboard, 3, view.surface)?
             }
         }?
-        assert drain_window(mut t)? == [ClientEvent.Key { time_ms: 5, key: 31, pressed: true }]
+        assert drain_window(mut t)? == [ClientEvent.Key { time_ms: 5, key: 31, pressed: true }, ClientEvent.KeyboardLeave]
         assert peer_read(mut p)?
         assert peer_count(p, view.wm_base, pong) == 2 && peer_arg(p, view.wm_base, pong, 0)? == 77
         assert !is_open("bwl-client-keymap-ping")? && t.window.buf.rx_fds_view().is_empty()

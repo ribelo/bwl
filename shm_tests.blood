@@ -42,7 +42,7 @@ test "a memfd pool blits exact XRGB and premultiplied ARGB pixels, and frees its
             defer ShmStore.close(move s)
             let data = shm_words([0x00112233, 0x7fa0b0c0, 0xff102030, 0x80400020, 0x00000000, 0x80800000])
             let pool = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-pixels", data.view_of(), true)?, 24)?
-            assert is_mapped("bwl-shm-pixels")?
+            assert !is_mapped("bwl-shm-pixels")?
             assert is_open("bwl-shm-pixels")?
 
             let xrgb = s.create_buffer(pool, 0, 2, 1, 8, 1)?
@@ -67,13 +67,12 @@ test "a memfd pool blits exact XRGB and premultiplied ARGB pixels, and frees its
             assert pixel_at(clear, 3, 0) == (255, 0, 0, 128)
 
         }
-        assert !is_mapped("bwl-shm-pixels")?
         assert !is_open("bwl-shm-pixels")?
     }
 }
 
 test "blending onto a translucent canvas weighs both colours, and clamps invalid premultiplied input" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let pool = s.create_pool_bytes(shm_words([0x80800000, 0x01ffffff]))?
@@ -86,7 +85,7 @@ test "blending onto a translucent canvas weighs both colours, and clamps invalid
     }
 }
 
-test "a destroyed pool stays readable until its last buffer goes, then is unmapped and closed" {
+test "a destroyed pool stays readable until its last buffer goes, then is closed" {
     provide { std.sys.SystemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
@@ -100,13 +99,12 @@ test "a destroyed pool stays readable until its last buffer goes, then is unmapp
         assert (try s.destroy_pool(pool)) is .Err(.PoolNotFound)
 
         s.destroy_buffer(first)?
-        assert is_mapped("bwl-shm-lifetime")?
+        assert is_open("bwl-shm-lifetime")?
         let canvas = PixelCanvas.new_transparent(1, 1)
         s.blit_buffer(second, mut canvas, 0, 0)?
         assert pixel_at(canvas, 0, 0) == (4, 5, 6, 255)
 
         s.destroy_buffer(second)?
-        assert !is_mapped("bwl-shm-lifetime")?
         assert !is_open("bwl-shm-lifetime")?
         assert s.get_buffer(second) == .None
         assert (try s.blit_buffer(second, mut canvas, 0, 0)) is .Err(.BufferNotFound)
@@ -116,7 +114,7 @@ test "a destroyed pool stays readable until its last buffer goes, then is unmapp
 }
 
 test "freeing one pool leaves the others under their own IDs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let first = s.create_pool_bytes(shm_words([0x00010101]))?
@@ -136,7 +134,7 @@ test "freeing one pool leaves the others under their own IDs" {
     }
 }
 
-test "resize_pool only grows, maps the file again, and keeps the old mapping on failure" {
+test "resize_pool only grows, needs a file as long, and leaves the pool alone on failure" {
     provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
         {
             let s = ShmStore.new()
@@ -164,12 +162,12 @@ test "resize_pool only grows, maps the file again, and keeps the old mapping on 
             s.blit_buffer(new, mut canvas, 1, 0)?
             assert canvas.rgba == [0xaa, 0xbb, 0xcc, 255, 1, 2, 3, 255]
         }
-        assert !is_mapped("bwl-shm-resize")?
+        assert !is_open("bwl-shm-resize")?
     }
 }
 
 test "resizing a pool made from bytes keeps them and adds zeroes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let pool = s.create_pool_bytes(shm_words([0x00aabbcc]))?
@@ -193,14 +191,41 @@ test "create_pool refuses bad sizes and short files, and closes the descriptor" 
         }
         let short = memfd_from_bytes(c"bwl-shm-refused", data.view_of(), true)?
         assert (try s.create_pool_fd(move short, 5)) is .Err(.MapFailed { .. })
-        assert !is_mapped("bwl-shm-refused")?
         assert !is_open("bwl-shm-refused")?
         assert (try s.create_pool_bytes([])) is .Err(.InvalidSize)
     }
 }
 
+test "a client that truncates its pool's file gets an error, not a SIGBUS, and leaks nothing" {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
+        {
+            let s = ShmStore.new()
+            defer ShmStore.close(move s)
+            // Two pages, of which the client later keeps none, then one.
+            let client = memfd_from_bytes(c"bwl-shm-truncated", Vec.filled(8192, 7u8), false)?
+            defer std.os.close_quiet(move client)
+            let fd = std.sys.Fs.open("/proc/self/fd/${client.borrow().raw_fd()}", .Read)?
+            let pool = s.create_pool_fd(move fd, 8192)?
+            let buf = s.create_buffer(pool, 0, 32, 64, 128, 1)?
+            let layers: [CompositeItem; 1] = [CompositeItem { buffer: buf, x: 0, y: 0 }]
+            let whole = PixelCanvas.new_solid(32, 64, 7, 7, 7, 255)
+            assert s.composite_layers(32, 64, layers)? == whole
+
+            std.os.ftruncate(mut client, 0)?
+            assert (try s.composite_layers(32, 64, layers)) is .Err(.MapFailed { .. })
+            std.os.ftruncate(mut client, 4096)?
+            assert (try s.composite_layers(32, 64, layers)) is .Err(.MapFailed { .. })
+            assert (try s.resize_pool(pool, 8193)) is .Err(.MapFailed { .. })
+            // The rows that are still there can be read.
+            assert s.composite_layers(32, 32, layers)? == PixelCanvas.new_solid(32, 32, 0, 0, 0, 255)
+            assert !is_mapped("bwl-shm-truncated")?
+        }
+        assert !is_open("bwl-shm-truncated")?
+    }
+}
+
 test "create_buffer refuses every buffer that does not fit its pool, without overflow" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let max = std.i32.MAX
@@ -232,7 +257,7 @@ test "create_buffer refuses every buffer that does not fit its pool, without ove
 }
 
 test "composite_layers stacks a root, a subsurface and a translucent popup, clipped at the edges" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         // Rows of root have a stride one pixel wider than the image; 0xdead00 must never show.
@@ -276,7 +301,7 @@ test "composite_layers stacks a root, a subsurface and a translucent popup, clip
 }
 
 test "extreme positions and canvas sizes neither trap nor allocate without limit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bwl.ScmSys } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let pool = s.create_pool_bytes(shm_words([0x00ffffff]))?

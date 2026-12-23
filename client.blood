@@ -700,7 +700,8 @@ priv fn note_keyboard(event: bwl.proto.wayland.WlKeyboardEvent, mut out: Vec<Cli
             out.push(.Key { time_ms: time, key, pressed: state == bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_PRESSED })
         .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } =>
             out.push(.Modifiers { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group })
-        .Keymap { .. } | .Enter { .. } | .Leave { .. } | .RepeatInfo { .. } => ()
+        .Leave { .. } => out.push(.KeyboardLeave)
+        .Keymap { .. } | .Enter { .. } | .RepeatInfo { .. } => ()
     }
 }
 
