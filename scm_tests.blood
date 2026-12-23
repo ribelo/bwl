@@ -1,0 +1,44 @@
+namespace bwl
+
+test "scm_rights transfers a sealed memfd across an AF_UNIX socketpair and mmap_shm_ro_fd reads it" {
+    provide { std.sys.Unix.Live, std.sys.SystemFs, std.os.Libc, bwl.ScmSys } {
+        let (tx, rx) = std.sys.Unix.pair_nonblocking()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        let payload = std.bytes.of_str("hello-bwl-shm-frame")
+        // Close sender's copy immediately after sendmsg; the kernel keeps the fd alive in flight.
+        {
+            let memfd = memfd_from_bytes(c"bwl-test-shm", payload.view_of(), true)?
+            defer std.os.close_quiet(move memfd)
+            let header = std.bytes.of_str("WL01")
+            let send_fds: [i32; 1] = [memfd.borrow().raw_fd()]
+            let sent = scm_send_raw(tx.borrow().raw_fd(), header.view_of(), send_fds)?
+            assert sent == 4
+        }
+
+        let recv_buf: [u8; 16] = [0; 16]
+        let recv_fds: [i32; 4] = [-1; 4]
+        let got = scm_recv_raw(rx.borrow().raw_fd(), mut recv_buf, mut recv_fds)?
+        assert got.bytes == 4
+        assert got.fds == 1
+        assert recv_buf[0] == 'W'
+        assert recv_buf[1] == 'L'
+        assert recv_buf[2] == '0'
+        assert recv_buf[3] == '1'
+
+        let mapped = {
+            let remote_fd = std.os.from_raw(recv_fds[0])
+            defer std.os.close_quiet(move remote_fd)
+            std.sys.Fs.mmap_shm_ro_fd(remote_fd)?
+        }
+        defer { let _ = (try std.SharedReadMap.close(move mapped)).ok() }
+
+        assert mapped.len() == payload.len()
+        let out_arr: [u8; 19] = [0; 19]
+        mapped.copy_out(0, mut out_arr)
+        for i in 0..payload.len() {
+            assert out_arr[i] == payload[i]
+        }
+    }
+}

@@ -1,0 +1,54 @@
+/// AF_UNIX `SCM_RIGHTS` file-descriptor passing and `memfd_create` wrapper for Linux.
+namespace bwl
+
+/// Maximum number of file descriptors sent or received in a single `sendmsg`/`recvmsg` call.
+pub const SCM_MAX_FDS: u64 = 64
+
+/// Foreign operations backing `SCM_RIGHTS` fd passing and `memfd_create` (`c/scm_rights.c`).
+/// Wire `bwl.ScmSys` at the program root or test.
+pub shareable extern service ScmSys {
+    @target(os: "linux")
+    priv fn send_with_fds(fd: i32, data: [u8], fds: [i32]) -> i64 fails { std.os.Errno } = "bwl_scm_send"
+    @target(os: "linux")
+    priv fn recv_with_fds(fd: i32, mut data: [u8], mut fds: [i32], mut fds_out: u64) -> i64 fails { std.os.Errno } = "bwl_scm_recv"
+    @target(os: "linux")
+    priv fn memfd_create(name: std.ffi.CStr, data: [u8], seal_ro: i32) -> i32 fails { std.os.Errno } = "bwl_scm_memfd_create"
+}
+
+/// Result of one `recv_with_fds` call on a non-blocking Unix domain socket.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScmRecvResult {
+    pub bytes: u64
+    pub fds: u64
+}
+
+/// Sends `data` along with raw file descriptors `fds` over connected AF_UNIX socket `sock`.
+/// Fails with `std.os.Errno` (`EAGAIN` on full non-blocking socket, `EPIPE` on closed peer).
+pub fn scm_send_raw(sock: i32, data: [u8], fds: [i32]) -> u64 needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let n: i64 = ScmSys.send_with_fds(sock, data, fds)?
+    n.to_u64()
+}
+
+/// Receives up to `data.len()` bytes and `fds.len()` `CLOEXEC` file descriptors from `sock`.
+/// Returns `bytes == 0` on clean peer EOF.
+pub fn scm_recv_raw(sock: i32, mut data: [u8], mut fds: [i32]) -> ScmRecvResult needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let fds_out: u64 = 0
+    let n: i64 = ScmSys.recv_with_fds(sock, mut data, mut fds, mut fds_out)?
+    ScmRecvResult { bytes: n.to_u64(), fds: fds_out }
+}
+
+/// Creates a `CLOEXEC` anonymous `memfd` initialized with `data`, optionally sealed read-only.
+pub fn memfd_from_bytes(name: std.ffi.CStr, data: [u8], seal_ro: bool) -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let flag: i32 = if seal_ro { 1 } else { 0 }
+    let raw: i32 = ScmSys.memfd_create(name, data, flag)?
+    std.os.from_raw(raw)
+}

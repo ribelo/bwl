@@ -1,0 +1,15 @@
+/// `bwl`: pure-Blood Wayland protocol and compositor library (`namespace bwl`).
+/// Phase 1 C FFI is strictly limited to `c/scm_rights.c` for AF_UNIX `SCM_RIGHTS`
+/// file-descriptor passing and `memfd_create`, which Blood `std` does not expose.
+Package {
+    name: "bwl"
+    src: "."
+    deps: []
+    ffi: Ffi {
+        symbols: ["bwl_scm_*"]
+        linux: Link {
+            c_sources: ["c/scm_rights.c"]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}

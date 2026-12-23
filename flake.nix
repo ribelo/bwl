@@ -1,0 +1,47 @@
+{
+  description = "bwl: pure-Blood Wayland protocol and compositor library";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    blood-nix.url = "github:sakompella/blood.nix";
+  };
+
+  nixConfig = {
+    extra-substituters = [ "https://sakompella.cachix.org" ];
+    extra-trusted-public-keys = [
+      "sakompella.cachix.org-1:OjPugcb7pcTP4SjrmPXLV1TdP8v6XvoetfHnigyDtiA="
+    ];
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      blood-nix,
+      ...
+    }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs { inherit system; };
+      blood = blood-nix.packages.${system}.blood;
+    in
+    {
+      devShells.${system}.default = pkgs.mkShellNoCC {
+        hardeningDisable = [ "fortify" ];
+        packages = [
+          blood
+          pkgs.clang
+          pkgs.pkg-config
+          pkgs.wayland
+          pkgs.wayland-scanner
+          pkgs.wayland-protocols
+          pkgs.wlr-protocols
+          pkgs.wayland-utils
+        ];
+
+        BWL_WAYLAND_XML = "${pkgs.wayland-scanner}/share/wayland/wayland.xml";
+        BWL_WAYLAND_PROTOCOLS_DIR = "${pkgs.wayland-protocols}/share/wayland-protocols";
+        BWL_WLR_PROTOCOLS_DIR = "${pkgs.wlr-protocols}/share/wlr-protocols";
+      };
+    };
+}
