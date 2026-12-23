@@ -1,0 +1,412 @@
+/// Wayland binary wire protocol codec (pure Blood, zero I/O, zero FFI).
+///
+/// Wire layout (host-endian, little-endian on Linux x86_64/aarch64):
+///   - Header (8 bytes): `object_id: u32`, `(size << 16) | opcode: u32`
+///     where `size >= 8`, `size % 4 == 0`, and `size <= WIRE_MAX_MSG_SIZE`.
+///   - `int` / `uint` / `object` / `new_id` / `fixed`: 4 bytes LE (`fixed` is 24.8 signed).
+///   - `string`: `len_with_nul: u32` (`0` = null), then `len_with_nul` bytes ending with `\0`,
+///     padded with zero bytes to the next 4-byte boundary.
+///   - `array`: `len: u32`, then `len` bytes, padded with zero bytes to the next 4-byte boundary.
+///   - `fd`: out-of-band in the ancillary `SCM_RIGHTS` FIFO queue (0 bytes in payload).
+namespace bwl
+
+/// Size of a Wayland wire message header in bytes.
+pub const WIRE_HEADER_SIZE: u64 = 8
+
+/// Maximum valid Wayland message size representable in the 16-bit aligned size field.
+pub const WIRE_MAX_MSG_SIZE: u64 = 65532
+
+/// Wayland 24.8 signed fixed-point number (`wl_fixed_t`).
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Fixed {
+    pub raw: i32
+}
+
+/// Converts an integer pixel/logical coordinate to `Fixed` (traps on overflow).
+pub fn Fixed.from_int(n: i32) -> Fixed {
+    Fixed { raw: n * 256i32 }
+}
+
+/// Converts a floating-point coordinate to `Fixed` (round-to-nearest-even via `* 256.0`).
+pub fn Fixed.from_f64(v: f64) -> Fixed {
+    let scaled = v * 256.0
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    Fixed { raw: rounded.to_i32() }
+}
+
+/// Truncates `Fixed` toward zero to an integer.
+pub fn Fixed.to_int(f: Fixed) -> i32 {
+    f.raw / 256i32
+}
+
+/// Converts `Fixed` to `f64`.
+pub fn Fixed.to_f64(f: Fixed) -> f64 {
+    f.raw.to_f64() / 256.0
+}
+
+/// Decoded 8-byte Wayland message header.
+@derive(Copy, std.Eq, std.Show)
+pub struct WireHeader {
+    pub object_id: u32
+    pub opcode: u16
+    pub size: u16
+}
+
+/// Failures raised while encoding or decoding Wayland wire frames.
+@derive(Copy, std.Eq, std.Show)
+pub enum WireError {
+    /// Need more bytes before a complete frame header or body is present.
+    Incomplete
+    /// Message header `size` is `< 8` or not 4-byte aligned.
+    InvalidHeaderSize { size: u16 }
+    /// Payload ended before an argument could be read.
+    UnexpectedEof
+    /// String payload is missing its required trailing NUL byte or has invalid UTF-8.
+    InvalidString
+    /// A non-nullable string or object was encoded as null (`0`).
+    UnexpectedNull
+    /// Payload requires a file descriptor, but the ancillary fd queue is empty.
+    MissingFd
+    /// Message has unconsumed trailing bytes after decoding all arguments.
+    TrailingBytes { count: u64 }
+    /// Encoded message exceeded `WIRE_MAX_MSG_SIZE` (65532 bytes).
+    MessageTooLarge { size: u64 }
+    /// String contained an interior NUL byte.
+    InteriorNul
+}
+
+/// Rounds `n` up to the next 4-byte alignment boundary.
+@inline
+pub fn wire_align4(n: u64) -> u64 {
+    (n + 3u64) & (~3u64)
+}
+
+/// Peeks a Wayland wire header at `data[offset..]` without advancing.
+/// Fails `WireError.Incomplete` if fewer than 8 bytes remain, or `InvalidHeaderSize` if malformed.
+pub fn wire_peek_header(data: [u8], offset: u64) -> WireHeader fails { WireError } {
+    if offset > data.len() || data.len() - offset < WIRE_HEADER_SIZE {
+        fail .Incomplete
+    }
+    let obj_id = read_u32_le(data, offset)
+    let word1 = read_u32_le(data, offset + 4u64)
+    let opcode = (word1 & 0xFFFFu32).to_u16()
+    let size = (word1 >> 16u32).to_u16()
+    let size_u64 = size.to_u64()
+    if size_u64 < WIRE_HEADER_SIZE || (size_u64 & 3u64) != 0u64 {
+        fail .InvalidHeaderSize { size }
+    }
+    WireHeader { object_id: obj_id, opcode, size }
+}
+
+/// Cursor decoding the arguments of a single framed Wayland wire message.
+pub struct WireReader {
+    pub header: WireHeader
+    priv pos: u64
+    priv end: u64
+    priv fd_pos: u64
+}
+
+/// Begins reading a single Wayland message starting at `data[offset..]`.
+/// Fails `Incomplete` if fewer than `header.size` bytes are available in `data[offset..]`.
+pub fn WireReader.begin(data: [u8], offset: u64, fd_pos: u64) -> WireReader fails { WireError } {
+    let hdr = wire_peek_header(data, offset)?
+    let msg_len = hdr.size.to_u64()
+    if data.len() - offset < msg_len {
+        fail .Incomplete
+    }
+    WireReader {
+        header: hdr,
+        pos: offset + WIRE_HEADER_SIZE,
+        end: offset + msg_len,
+        fd_pos,
+    }
+}
+
+/// Number of unread payload bytes remaining in this message.
+pub fn WireReader.remaining(r: WireReader) -> u64 {
+    r.end - r.pos
+}
+
+/// Byte offset immediately after this message (for advancing stream cursors).
+pub fn WireReader.end_offset(r: WireReader) -> u64 {
+    r.end
+}
+
+/// Next unread file descriptor index in the caller's ancillary fd queue.
+pub fn WireReader.fd_cursor(r: WireReader) -> u64 {
+    r.fd_pos
+}
+
+/// Verifies all payload bytes of this message were consumed.
+pub fn WireReader.finish(r: WireReader) fails { WireError } {
+    if r.pos != r.end {
+        fail .TrailingBytes { count: r.end - r.pos }
+    }
+}
+
+/// Reads a 32-bit unsigned integer (`uint`, `object`, or `new_id`).
+pub fn WireReader.read_u32(mut r: WireReader, data: [u8]) -> u32 fails { WireError } {
+    if r.end - r.pos < 4u64 {
+        fail .UnexpectedEof
+    }
+    let v = read_u32_le(data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+/// Reads a 32-bit signed integer (`int`).
+pub fn WireReader.read_i32(mut r: WireReader, data: [u8]) -> i32 fails { WireError } {
+    r.read_u32(data)?.to_i32()
+}
+
+/// Reads a Wayland 24.8 signed fixed-point value (`fixed`).
+pub fn WireReader.read_fixed(mut r: WireReader, data: [u8]) -> Fixed fails { WireError } {
+    Fixed { raw: r.read_i32(data)? }
+}
+
+/// Reads a non-null object ID (`object` with `allow-null="false"`).
+pub fn WireReader.read_object(mut r: WireReader, data: [u8]) -> u32 fails { WireError } {
+    let id = r.read_u32(data)?
+    if id == 0u32 {
+        fail .UnexpectedNull
+    }
+    id
+}
+
+/// Reads a nullable object ID (`object` with `allow-null="true"`): `0` maps to `.None`.
+pub fn WireReader.read_object_opt(mut r: WireReader, data: [u8]) -> Option<u32> fails { WireError } {
+    let id = r.read_u32(data)?
+    if id == 0u32 { .None } else { .Some(id) }
+}
+
+/// Reads a `new_id` (always non-zero).
+pub fn WireReader.read_new_id(mut r: WireReader, data: [u8]) -> u32 fails { WireError } {
+    r.read_object(data)?
+}
+
+/// Untyped `new_id` payload (`wl_registry.bind`): `(interface, version, id)`.
+@derive(std.Eq, std.Show)
+pub struct UntypedNewId {
+    pub interface: str
+    pub version: u32
+    pub id: u32
+}
+
+/// Reads an untyped `new_id` (`string`, `uint`, `uint`).
+pub fn WireReader.read_untyped_new_id(mut r: WireReader, data: [u8]) -> UntypedNewId fails { WireError } {
+    let iface = r.read_str(data)?
+    let version = r.read_u32(data)?
+    let id = r.read_object(data)?
+    UntypedNewId { interface: iface, version, id }
+}
+
+/// Reads a nullable Wayland string (`len == 0` -> `.None`).
+pub fn WireReader.read_str_opt(mut r: WireReader, data: [u8]) -> Option<str> fails { WireError } {
+    let len_u32 = r.read_u32(data)?
+    if len_u32 == 0u32 {
+        return .None
+    }
+    let len = len_u32.to_u64()
+    let padded = wire_align4(len)
+    if r.end - r.pos < padded {
+        fail .UnexpectedEof
+    }
+    let start = r.pos
+    // Must end with NUL byte.
+    if data[start + len - 1u64] != 0u8 {
+        fail .InvalidString
+    }
+    let text_len = len - 1u64
+    let s = try {
+        std.text.from_utf8_slice(data[start..start + text_len])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidString,
+    }
+    r.pos += padded
+    .Some(s)
+}
+
+/// Reads a non-nullable Wayland string.
+pub fn WireReader.read_str(mut r: WireReader, data: [u8]) -> str fails { WireError } {
+    match r.read_str_opt(data)? {
+        .Some(s) => s
+        .None => fail .UnexpectedNull
+    }
+}
+
+/// Reads a Wayland byte array (`len: u32`, followed by `len` bytes padded to 4 bytes).
+pub fn WireReader.read_array(mut r: WireReader, data: [u8]) -> Vec<u8> fails { WireError } {
+    let len = r.read_u32(data)?.to_u64()
+    let padded = wire_align4(len)
+    if r.end - r.pos < padded {
+        fail .UnexpectedEof
+    }
+    let start = r.pos
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(data[start + i])
+    }
+    r.pos += padded
+    out
+}
+
+/// Pops the next ancillary file descriptor from `fds[r.fd_pos]`.
+pub fn WireReader.read_fd(mut r: WireReader, fds: [i32]) -> i32 fails { WireError } {
+    if r.fd_pos >= fds.len() {
+        fail .MissingFd
+    }
+    let fd = fds[r.fd_pos]
+    r.fd_pos += 1u64
+    fd
+}
+
+/// Encoder that writes Wayland wire messages into an owned byte buffer and ancillary fd list.
+pub struct WireWriter {
+    pub bytes: std.bytes.Bytes
+    pub fds: Vec<i32>
+    priv msg_start: u64
+    priv in_msg: bool
+}
+
+/// Creates a new `WireWriter` with an initial byte capacity.
+pub fn WireWriter.with_capacity(cap: u64) -> WireWriter {
+    WireWriter {
+        bytes: std.bytes.Bytes.with_capacity(cap),
+        fds: [],
+        msg_start: 0,
+        in_msg: false,
+    }
+}
+
+/// Creates a new empty `WireWriter`.
+pub fn WireWriter.new() -> WireWriter {
+    WireWriter.with_capacity(256)
+}
+
+/// Clears buffered bytes and fds for reuse without freeing capacity.
+pub fn WireWriter.clear(mut w: WireWriter) {
+    w.bytes.clear()
+    w.fds.clear()
+    w.msg_start = 0
+    w.in_msg = false
+}
+
+/// Begins a new Wayland message for `(object_id, opcode)`. Call `finish_msg()` after writing args.
+pub fn WireWriter.begin_msg(mut w: WireWriter, object_id: u32, opcode: u16) {
+    w.msg_start = w.bytes.len()
+    w.in_msg = true
+    w.bytes.push_u32_le(object_id)
+    // Placeholder word1 with opcode in low 16 bits; size patched by `finish_msg`.
+    w.bytes.push_u32_le(opcode.to_u32())
+}
+
+/// Writes a 32-bit unsigned integer (`uint`, `object`, or `new_id`).
+pub fn WireWriter.put_u32(mut w: WireWriter, v: u32) {
+    w.bytes.push_u32_le(v)
+}
+
+/// Writes a 32-bit signed integer (`int`).
+pub fn WireWriter.put_i32(mut w: WireWriter, v: i32) {
+    w.bytes.push_u32_le(v.to_u32())
+}
+
+/// Writes a 24.8 signed fixed-point value (`fixed`).
+pub fn WireWriter.put_fixed(mut w: WireWriter, v: Fixed) {
+    w.put_i32(v.raw)
+}
+
+/// Writes a nullable object ID (`None` encodes as `0`).
+pub fn WireWriter.put_object_opt(mut w: WireWriter, id: Option<u32>) {
+    match id {
+        .Some(v) => w.put_u32(v)
+        .None => w.put_u32(0u32)
+    }
+}
+
+/// Writes an untyped `new_id` (`string`, `uint`, `uint`).
+pub fn WireWriter.put_untyped_new_id(mut w: WireWriter, iface: str, version: u32, id: u32) fails { WireError } {
+    w.put_str(iface)?
+    w.put_u32(version)
+    w.put_u32(id)
+}
+
+/// Writes a non-null Wayland string (fails `InteriorNul` if `s` contains a NUL byte).
+pub fn WireWriter.put_str(mut w: WireWriter, s: str) fails { WireError } {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 0u8 {
+            fail .InteriorNul
+        }
+    }
+    let len_with_nul = n + 1u64
+    if len_with_nul > WIRE_MAX_MSG_SIZE {
+        fail .MessageTooLarge { size: len_with_nul }
+    }
+    w.bytes.push_u32_le(len_with_nul.to_u32())
+    w.bytes.push_str(s)
+    w.bytes.push_byte(0u8)
+    let rem = len_with_nul & 3u64
+    if rem != 0u64 {
+        let pad = 4u64 - rem
+        for _ in 0..pad {
+            w.bytes.push_byte(0u8)
+        }
+    }
+}
+
+/// Writes a nullable Wayland string (`None` encodes as length `0`).
+pub fn WireWriter.put_str_opt(mut w: WireWriter, s: Option<str>) fails { WireError } {
+    match s {
+        .Some(text) => w.put_str(text)?
+        .None => w.bytes.push_u32_le(0u32)
+    }
+}
+
+/// Writes a Wayland byte array (`len: u32`, bytes, 4-byte zero padding).
+pub fn WireWriter.put_array(mut w: WireWriter, data: [u8]) fails { WireError } {
+    let n = data.len()
+    if n > WIRE_MAX_MSG_SIZE {
+        fail .MessageTooLarge { size: n }
+    }
+    w.bytes.push_u32_le(n.to_u32())
+    w.bytes.push_bytes(data)
+    let rem = n & 3u64
+    if rem != 0u64 {
+        let pad = 4u64 - rem
+        for _ in 0..pad {
+            w.bytes.push_byte(0u8)
+        }
+    }
+}
+
+/// Appends an out-of-band file descriptor to the ancillary fd queue.
+pub fn WireWriter.put_fd(mut w: WireWriter, fd: i32) {
+    w.fds.push(fd)
+}
+
+/// Finalizes the active message by patching its 16-bit byte size into the header.
+pub fn WireWriter.finish_msg(mut w: WireWriter) fails { WireError } {
+    if !w.in_msg {
+        return
+    }
+    let total = w.bytes.len() - w.msg_start
+    if total < WIRE_HEADER_SIZE || total > WIRE_MAX_MSG_SIZE || (total & 3u64) != 0u64 {
+        w.in_msg = false
+        fail .MessageTooLarge { size: total }
+    }
+    let hdr_slice = w.bytes.slice_mut(w.msg_start + 4u64, w.msg_start + 8u64)
+    let low = hdr_slice[0].to_u32() | (hdr_slice[1].to_u32() << 8u32)
+    let word1 = (total.to_u32() << 16u32) | (low & 0xFFFFu32)
+    hdr_slice[0] = (word1 & 0xFFu32).to_u8()
+    hdr_slice[1] = ((word1 >> 8u32) & 0xFFu32).to_u8()
+    hdr_slice[2] = ((word1 >> 16u32) & 0xFFu32).to_u8()
+    hdr_slice[3] = ((word1 >> 24u32) & 0xFFu32).to_u8()
+    w.in_msg = false
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}

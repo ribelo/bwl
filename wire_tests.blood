@@ -1,0 +1,142 @@
+namespace bwl
+
+test "wire codec round-trips every Wayland argument type including UTF-8 strings and fds" {
+    let w = WireWriter.new()
+    w.begin_msg(42u32, 7u16)
+    w.put_i32(-12345i32)
+    w.put_u32(0xDEAD_BEEFu32)
+    w.put_fixed(Fixed.from_f64(-12.5))
+    w.put_str("zażółć gęślą jaźń")?
+    w.put_str_opt(.None)?
+    w.put_str_opt(.Some("ab"))?
+    w.put_object_opt(.Some(99u32))
+    w.put_object_opt(.None)
+    w.put_untyped_new_id("wl_compositor", 6u32, 3u32)?
+    let arr: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    w.put_array(arr)?
+    w.put_fd(17i32)
+    w.put_fd(29i32)
+    w.finish_msg()?
+
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+    let r = WireReader.begin(data, 0u64, 0u64)?
+    assert r.header.object_id == 42u32
+    assert r.header.opcode == 7u16
+    assert r.header.size.to_u64() == data.len()
+    assert r.read_i32(data)? == -12345i32
+    assert r.read_u32(data)? == 0xDEAD_BEEFu32
+    assert r.read_fixed(data)? == Fixed.from_f64(-12.5)
+    assert r.read_str(data)? == "zażółć gęślą jaźń"
+    assert r.read_str_opt(data)? is .None
+    assert r.read_str_opt(data)? == .Some("ab")
+    assert r.read_object_opt(data)? == .Some(99u32)
+    assert r.read_object_opt(data)? is .None
+    let uid = r.read_untyped_new_id(data)?
+    assert uid.interface == "wl_compositor"
+    assert uid.version == 6u32
+    assert uid.id == 3u32
+    let got_arr = r.read_array(data)?
+    assert got_arr.len() == 5
+    for i in 0..5u64 {
+        assert got_arr[i] == (i + 1u64).to_u8()
+    }
+    assert r.read_fd(fds)? == 17i32
+    assert r.read_fd(fds)? == 29i32
+    assert r.fd_cursor() == 2u64
+    r.finish()?
+}
+
+test "wire codec rejects malformed headers, truncated frames, missing NUL, and missing fd" {
+    // Incomplete header (< 8 bytes)
+    let short: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    assert (try wire_peek_header(short, 0u64)) is .Err(.Incomplete)
+
+    // Header claiming size 4 (< 8)
+    let bad_small: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8]
+    assert (try wire_peek_header(bad_small, 0u64)) is .Err(.InvalidHeaderSize { size: 4u16 })
+
+    // Header claiming unaligned size 10
+    let bad_align: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 0u8]
+    assert (try wire_peek_header(bad_align, 0u64)) is .Err(.InvalidHeaderSize { size: 10u16 })
+
+    // Header claiming size 16 when only 8 bytes exist
+    let trunc: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8]
+    assert (try WireReader.begin(trunc, 0u64, 0u64)) is .Err(.Incomplete)
+
+    // String missing trailing NUL byte
+    let no_nul: [u8; 16] = [
+        1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8,
+        3u8, 0u8, 0u8, 0u8, 'a', 'b', 'c', 0u8
+    ]
+    let r1 = WireReader.begin(no_nul, 0u64, 0u64)?
+    assert (try r1.read_str(no_nul)) is .Err(.InvalidString)
+
+    // Missing fd
+    let empty_msg: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8]
+    let r2 = WireReader.begin(empty_msg, 0u64, 0u64)?
+    let no_fds: [i32; 0] = []
+    assert (try r2.read_fd(no_fds)) is .Err(.MissingFd)
+
+    // Interior NUL rejected on encode
+    let w = WireWriter.new()
+    w.begin_msg(1u32, 0u16)
+    let bad_str = std.text.from_utf8_slice([65u8, 0u8, 66u8])?
+    assert (try w.put_str(bad_str)) is .Err(.InteriorNul)
+}
+
+test "wire codec property: multi-message framing round-trips arbitrary lengths and padding" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let count = random.pick(6) + 1u64
+    let w = WireWriter.new()
+    let expected_ids = Vec.with_capacity<u32>(count)
+    let expected_ops = Vec.with_capacity<u16>(count)
+    let expected_ints = Vec.with_capacity<i32>(count)
+    let expected_strs = Vec.with_capacity<str>(count)
+    let expected_arr_lens = Vec.with_capacity<u64>(count)
+
+    for _ in 0..count {
+        let obj = (random.pick(10000) + 1u64).to_u32()
+        let op = random.pick(64).to_u16()
+        let iv = random.pick(100000).to_i32() - 50000i32
+        let slen = random.pick(25)
+        let sb = std.bytes.Bytes.with_capacity(slen)
+        for _ in 0..slen {
+            let ch = (random.pick(26) + 97u64).to_u8()
+            sb.push_byte(ch)
+        }
+        let s = sb.to_str()?
+        let alen = random.pick(20)
+        let ab = Vec.with_capacity<u8>(alen)
+        for j in 0..alen {
+            ab.push((j & 0xFFu64).to_u8())
+        }
+
+        w.begin_msg(obj, op)
+        w.put_i32(iv)
+        w.put_str(s)?
+        w.put_array(ab.view_of())?
+        w.finish_msg()?
+
+        expected_ids.push(obj)
+        expected_ops.push(op)
+        expected_ints.push(iv)
+        expected_strs.push(move s)
+        expected_arr_lens.push(alen)
+    }
+
+    let data = w.bytes.view_of()
+    let off: u64 = 0
+    for i in 0..count {
+        let r = WireReader.begin(data, off, 0u64)?
+        assert r.header.object_id == expected_ids[i]
+        assert r.header.opcode == expected_ops[i]
+        assert r.read_i32(data)? == expected_ints[i]
+        assert r.read_str(data)? == expected_strs[i]
+        let got_a = r.read_array(data)?
+        assert got_a.len() == expected_arr_lens[i]
+        r.finish()?
+        off = r.end_offset()
+    }
+    assert off == data.len()
+}

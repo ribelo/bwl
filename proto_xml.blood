@@ -1,0 +1,254 @@
+/// Wayland XML protocol specification parser (pure Blood over `pkg/xml`).
+namespace bwl
+
+/// Wayland protocol argument wire types (`<arg type="...">`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ArgKind {
+    Int
+    Uint
+    Fixed
+    String
+    Object
+    NewId
+    Array
+    Fd
+}
+
+/// One `<arg>` inside a Wayland `<request>` or `<event>`.
+@derive(std.Eq, std.Show)
+pub struct ArgSpec {
+    pub name: str
+    pub kind: ArgKind
+    pub interface: str
+    pub allow_null: bool
+    pub enum_ref: str
+}
+
+/// One `<request>` or `<event>` inside a Wayland `<interface>`.
+@derive(std.Eq, std.Show)
+pub struct MessageSpec {
+    pub name: str
+    pub opcode: u16
+    pub since: u32
+    pub is_destructor: bool
+    pub args: Vec<ArgSpec>
+}
+
+/// One `<entry>` inside a Wayland `<enum>`.
+@derive(std.Eq, std.Show)
+pub struct EnumEntrySpec {
+    pub name: str
+    pub value: str
+    pub since: u32
+}
+
+/// One `<enum>` inside a Wayland `<interface>`.
+@derive(std.Eq, std.Show)
+pub struct EnumSpec {
+    pub name: str
+    pub since: u32
+    pub bitfield: bool
+    pub entries: Vec<EnumEntrySpec>
+}
+
+/// One `<interface>` inside a Wayland `<protocol>`.
+@derive(std.Eq, std.Show)
+pub struct InterfaceSpec {
+    pub name: str
+    pub version: u32
+    pub requests: Vec<MessageSpec>
+    pub events: Vec<MessageSpec>
+    pub enums: Vec<EnumSpec>
+}
+
+/// Parsed Wayland XML `<protocol>`.
+@derive(std.Eq, std.Show)
+pub struct ProtocolSpec {
+    pub name: str
+    pub interfaces: Vec<InterfaceSpec>
+}
+
+/// Errors raised while parsing a Wayland XML protocol document.
+@derive(std.Eq, std.Show)
+pub enum XmlSpecError {
+    XmlScan { detail: str }
+    MissingAttr { tag: str, attr: str }
+    BadNumber { tag: str, attr: str, value: str }
+    UnknownArgType { value: str }
+    UnexpectedTag { tag: str }
+}
+
+priv enum ParseMsgKind {
+    None
+    Request
+    Event
+}
+
+/// Parses an official Wayland XML protocol specification into a typed `ProtocolSpec`.
+pub fn parse_protocol_xml(xml_bytes: [u8]) -> ProtocolSpec fails { XmlSpecError } {
+    let s = xml.Scanner.new()
+    s.push(xml_bytes)
+    s.finish()
+
+    let proto_name: str = ""
+    let interfaces: Vec<InterfaceSpec> = []
+
+    let in_iface = false
+    let cur_iface = InterfaceSpec { name: "", version: 1u32, requests: [], events: [], enums: [] }
+
+    let msg_kind = ParseMsgKind.None
+    let cur_msg = MessageSpec { name: "", opcode: 0u16, since: 1u32, is_destructor: false, args: [] }
+
+    let in_enum = false
+    let cur_enum = EnumSpec { name: "", since: 1u32, bitfield: false, entries: [] }
+
+    loop {
+        let step = try {
+            s.next()?
+        } catch {
+            e => fail XmlSpecError.XmlScan { detail: "$e" },
+        }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = s.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let is_empty = token.kind is .EmptyTag
+                    if token.named(buf, "protocol") {
+                        proto_name = req_attr(token, buf, "protocol", "name")?
+                    } else if token.named(buf, "interface") {
+                        let name = req_attr(token, buf, "interface", "name")?
+                        let ver = opt_u32_attr(token, buf, "interface", "version", 1u32)?
+                        let iface = InterfaceSpec { name, version: ver, requests: [], events: [], enums: [] }
+                        if is_empty {
+                            interfaces.push(move iface)
+                        } else {
+                            cur_iface = move iface
+                            in_iface = true
+                        }
+                    } else if token.named(buf, "request") && in_iface {
+                        let name = req_attr(token, buf, "request", "name")?
+                        let since = opt_u32_attr(token, buf, "request", "since", 1u32)?
+                        let is_dtor = opt_attr(token, buf, "type") == "destructor"
+                        let op = cur_iface.requests.len().to_u16()
+                        let m = MessageSpec { name, opcode: op, since, is_destructor: is_dtor, args: [] }
+                        if is_empty {
+                            cur_iface.requests.push(move m)
+                        } else {
+                            cur_msg = move m
+                            msg_kind = .Request
+                        }
+                    } else if token.named(buf, "event") && in_iface {
+                        let name = req_attr(token, buf, "event", "name")?
+                        let since = opt_u32_attr(token, buf, "event", "since", 1u32)?
+                        let is_dtor = opt_attr(token, buf, "type") == "destructor"
+                        let op = cur_iface.events.len().to_u16()
+                        let m = MessageSpec { name, opcode: op, since, is_destructor: is_dtor, args: [] }
+                        if is_empty {
+                            cur_iface.events.push(move m)
+                        } else {
+                            cur_msg = move m
+                            msg_kind = .Event
+                        }
+                    } else if token.named(buf, "arg") && !(msg_kind is .None) {
+                        let name = req_attr(token, buf, "arg", "name")?
+                        let ty_str = req_attr(token, buf, "arg", "type")?
+                        let kind = parse_arg_kind(ty_str)?
+                        let iface = opt_attr(token, buf, "interface")
+                        let allow_null = opt_attr(token, buf, "allow-null") == "true"
+                        let enum_ref = opt_attr(token, buf, "enum")
+                        cur_msg.args.push(ArgSpec { name, kind, interface: iface, allow_null, enum_ref })
+                    } else if token.named(buf, "enum") && in_iface {
+                        let name = req_attr(token, buf, "enum", "name")?
+                        let since = opt_u32_attr(token, buf, "enum", "since", 1u32)?
+                        let bitfield = opt_attr(token, buf, "bitfield") == "true"
+                        let en = EnumSpec { name, since, bitfield, entries: [] }
+                        if is_empty {
+                            cur_iface.enums.push(move en)
+                        } else {
+                            cur_enum = move en
+                            in_enum = true
+                        }
+                    } else if token.named(buf, "entry") && in_enum {
+                        let name = req_attr(token, buf, "entry", "name")?
+                        let value = req_attr(token, buf, "entry", "value")?
+                        let since = opt_u32_attr(token, buf, "entry", "since", 1u32)?
+                        cur_enum.entries.push(EnumEntrySpec { name, value, since })
+                    }
+                } else if token.kind is .EndTag {
+                    if token.named(buf, "request") && msg_kind is .Request {
+                        let finished = std.mem.replace(
+                            mut cur_msg,
+                            MessageSpec { name: "", opcode: 0u16, since: 1u32, is_destructor: false, args: [] },
+                        )
+                        cur_iface.requests.push(move finished)
+                        msg_kind = .None
+                    } else if token.named(buf, "event") && msg_kind is .Event {
+                        let finished = std.mem.replace(
+                            mut cur_msg,
+                            MessageSpec { name: "", opcode: 0u16, since: 1u32, is_destructor: false, args: [] },
+                        )
+                        cur_iface.events.push(move finished)
+                        msg_kind = .None
+                    } else if token.named(buf, "enum") && in_enum {
+                        let finished = std.mem.replace(
+                            mut cur_enum,
+                            EnumSpec { name: "", since: 1u32, bitfield: false, entries: [] },
+                        )
+                        cur_iface.enums.push(move finished)
+                        in_enum = false
+                    } else if token.named(buf, "interface") && in_iface {
+                        let finished = std.mem.replace(
+                            mut cur_iface,
+                            InterfaceSpec { name: "", version: 1u32, requests: [], events: [], enums: [] },
+                        )
+                        interfaces.push(move finished)
+                        in_iface = false
+                    }
+                }
+            }
+        }
+    }
+
+    ProtocolSpec { name: proto_name, interfaces }
+}
+
+priv fn req_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str) -> str fails { XmlSpecError } {
+    match tok.attr(buf, attr_name) {
+        .Some(a) => a.value(buf)
+        .None => fail XmlSpecError.MissingAttr { tag: tag.clone(), attr: attr_name.clone() }
+    }
+}
+
+priv fn opt_attr(tok: xml.Token, buf: [u8], attr_name: str) -> str {
+    match tok.attr(buf, attr_name) {
+        .Some(a) => a.value(buf)
+        .None => ""
+    }
+}
+
+priv fn opt_u32_attr(tok: xml.Token, buf: [u8], tag: str, attr_name: str, fallback: u32) -> u32 fails { XmlSpecError } {
+    let raw = opt_attr(tok, buf, attr_name)
+    if raw.is_empty() {
+        return fallback
+    }
+    try {
+        std.num.parse_u64(raw)?.to_u32()
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => {
+            fail XmlSpecError.BadNumber { tag: tag.clone(), attr: attr_name.clone(), value: raw }
+        }
+    }
+}
+
+priv fn parse_arg_kind(s: str) -> ArgKind fails { XmlSpecError } {
+    if s == "int" { .Int }
+    else if s == "uint" { .Uint }
+    else if s == "fixed" { .Fixed }
+    else if s == "string" { .String }
+    else if s == "object" { .Object }
+    else if s == "new_id" { .NewId }
+    else if s == "array" { .Array }
+    else if s == "fd" { .Fd }
+    else { fail XmlSpecError.UnknownArgType { value: s.clone() } }
+}
