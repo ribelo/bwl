@@ -12,7 +12,30 @@ namespace bwl
 /// without a limit a client could ask for any size.
 pub const MAX_CANVAS_BYTES: u64 = 67_108_864
 
+/// Most bytes one read of a pool takes, unless a single row is longer. Any buffer without absurd padding is
+/// read whole. The stride is the client's, so without a limit a few rows could make the compositor allocate
+/// gigabytes.
+priv const MAX_READ_BYTES: u64 = MAX_CANVAS_BYTES
+
 priv const BYTES_PER_PIXEL: u64 = 4
+
+/// Bytes of the eight pixels in one `simd<u8, 32>`.
+priv const SIMD_BYTES: u64 = 32
+
+/// Alpha of each little-endian pixel.
+priv const ALPHA_MASK: u32 = 0xff00_0000
+
+/// `swizzle` indices, within each half of the vector, that swap red and blue in every pixel.
+priv const SWAP_RED_BLUE: [u8; 32] = [
+    2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+]
+
+/// 255 in every alpha byte.
+priv const OPAQUE_ALPHA: [u8; 32] = [
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+]
 
 /// The `wl_shm.format` values every compositor must support.
 @derive(Copy, std.Eq, std.Show)
@@ -243,7 +266,7 @@ pub fn PixelCanvas.new_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8
 }
 
 /// Draws `buf` over `canvas` with its top-left corner at `(dst_x, dst_y)`, dropping what falls
-/// outside. Fails `MapFailed`, with part of the rows drawn, when the client has truncated its file.
+/// outside. Fails `MapFailed`, perhaps with part of the rows drawn, when the client has truncated its file.
 pub fn ShmStore.blit_buffer(
     s: ShmStore,
     buf: BufferId,
@@ -257,20 +280,30 @@ pub fn ShmStore.blit_buffer(
     let (src_y, at_y, rows) = clip(dst_y, b.height, canvas.height)
     if cols == 0 || rows == 0 { return }
     let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
+    let stride = b.stride.to_u64()
     let row_bytes = cols * BYTES_PER_PIXEL
-    // Only a pool with a descriptor needs somewhere to read a row into.
-    let row: Vec<u8> = if s.pools[slot].fd is .Some(_) { Vec.filled(row_bytes, 0) } else { [] }
-    for y in 0..rows {
-        let from = b.offset + (src_y + y) * b.stride.to_u64() + src_x * BYTES_PER_PIXEL
-        let to = ((at_y + y) * canvas.width.to_u64() + at_x) * BYTES_PER_PIXEL
-        let dst: [u8] = canvas.rgba.slice_mut(to, to + row_bytes)
-        match s.pools[slot].fd {
-            .Some(fd) => {
-                read_file(fd, mut row, from)?
-                draw_row(b.format, row.view_of(), mut dst)
-            },
-            .None => draw_row(b.format, s.pools[slot].bytes.view_range(from, from + row_bytes), mut dst),
-        }
+    let first = b.offset + src_y * stride + src_x * BYTES_PER_PIXEL
+    match s.pools[slot].fd {
+        .Some(fd) => {
+            let per_read = if row_bytes < MAX_READ_BYTES {
+                std.num.min(1 + (MAX_READ_BYTES - row_bytes) / stride, rows)
+            } else {
+                1
+            }
+            let block: Vec<u8> = Vec.filled((per_read - 1) * stride + row_bytes, 0)
+            let y: u64 = 0
+            while y < rows {
+                let n = std.num.min(per_read, rows - y)
+                let span = (n - 1) * stride + row_bytes
+                read_file(fd, mut block.slice_mut(0, span), first + y * stride)?
+                draw_rows(b.format, block.view_range(0, span), stride, row_bytes, n, mut canvas, at_x, at_y + y)
+                y += n
+            }
+        },
+        .None => {
+            let src = s.pools[slot].bytes.view_range(first, first + (rows - 1) * stride + row_bytes)
+            draw_rows(b.format, src, stride, row_bytes, rows, mut canvas, at_x, at_y)
+        },
     }
 }
 
@@ -388,27 +421,68 @@ priv fn clip(at: i32, len: u32, limit: u32) -> (u64, u64, u64) {
     ((first - at.to_i64()).to_u64(), first.to_u64(), (end - first).to_u64())
 }
 
-/// Draws the pixels `src` of a buffer over the canvas pixels `dst`.
-priv fn draw_row(format: ShmFormat, src: [u8], mut dst: [u8]) {
-    match format {
-        .Xrgb8888 => copy_opaque_row(src, mut dst),
-        .Argb8888 => blend_row(src, mut dst),
+/// Draws `rows` rows of `row_bytes` each, `stride` apart in `src`, with the first pixel at `(at_x, at_y)`.
+priv fn draw_rows(
+    format: ShmFormat,
+    src: [u8],
+    stride: u64,
+    row_bytes: u64,
+    rows: u64,
+    mut canvas: PixelCanvas,
+    at_x: u64,
+    at_y: u64,
+) {
+    for y in 0..rows {
+        let from = y * stride
+        let to = ((at_y + y) * canvas.width.to_u64() + at_x) * BYTES_PER_PIXEL
+        let dst: [u8] = canvas.rgba.slice_mut(to, to + row_bytes)
+        match format {
+            .Xrgb8888 => copy_opaque_row(src[from..from + row_bytes], mut dst),
+            .Argb8888 => blend_row(src[from..from + row_bytes], mut dst),
+        }
     }
 }
 
+/// Copies `src` with red and blue swapped and every pixel opaque: BGRX to RGBA, or RGBA to BGRX.
 priv fn copy_opaque_row(src: [u8], mut dst: [u8]) {
-    for px in 0..src.len / BYTES_PER_PIXEL {
-        let i = px * BYTES_PER_PIXEL
+    let swap = std.simd.u8x32.from_array(SWAP_RED_BLUE)
+    let opaque = std.simd.u8x32.from_array(OPAQUE_ALPHA)
+    let i: u64 = 0
+    while i + SIMD_BYTES <= src.len {
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i), swap) | opaque, mut dst, i)
+        i += SIMD_BYTES
+    }
+    while i + BYTES_PER_PIXEL <= src.len {
         dst[i] = src[i + 2]
         dst[i + 1] = src[i + 1]
         dst[i + 2] = src[i]
         dst[i + 3] = 255
+        i += BYTES_PER_PIXEL
     }
 }
 
-/// Source-over of premultiplied BGRA `src` onto straight RGBA `dst`.
+/// Source-over of premultiplied BGRA `src` onto straight RGBA `dst`. Eight pixels at a time are skipped when
+/// all are transparent and copied when all are opaque, which is what the blend comes to for them.
 priv fn blend_row(src: [u8], mut dst: [u8]) {
-    for px in 0..src.len / BYTES_PER_PIXEL {
+    let swap = std.simd.u8x32.from_array(SWAP_RED_BLUE)
+    let alpha_mask = std.simd.u32x8.splat(ALPHA_MASK)
+    let zero = std.simd.u32x8.splat(0)
+    let i: u64 = 0
+    while i + SIMD_BYTES <= src.len {
+        let alpha = std.simd.u32x8.load(src, i) & alpha_mask
+        if (alpha == alpha_mask).all() {
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i), swap), mut dst, i)
+        } else if !(alpha == zero).all() {
+            blend_pixels(src, mut dst, i, i + SIMD_BYTES)
+        }
+        i += SIMD_BYTES
+    }
+    blend_pixels(src, mut dst, i, src.len)
+}
+
+/// [[blend_row]] of the whole pixels in bytes `from..to`, one at a time.
+priv fn blend_pixels(src: [u8], mut dst: [u8], from: u64, to: u64) {
+    for px in from / BYTES_PER_PIXEL..to / BYTES_PER_PIXEL {
         let i = px * BYTES_PER_PIXEL
         let a = src[i + 3].to_u32()
         if a == 0 { continue }

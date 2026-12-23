@@ -762,11 +762,6 @@ priv fn frame_bytes(canvas: PixelCanvas) -> i32 fails { ClientError } {
 /// RGBA bytes as little-endian XRGB8888, opaque.
 priv fn to_xrgb(rgba: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(rgba.len(), 255)
-    for px in 0..rgba.len() / 4 {
-        let i = px * 4
-        out[i] = rgba[i + 2]
-        out[i + 1] = rgba[i + 1]
-        out[i + 2] = rgba[i]
-    }
+    copy_opaque_row(rgba, mut out.slice_mut(0, rgba.len()))
     out
 }

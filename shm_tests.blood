@@ -322,3 +322,194 @@ test "extreme positions and canvas sizes neither trap nor allocate without limit
         assert (try s.blit_buffer(buf, mut broken, 0, 0)) is .Err(.InvalidDimensions)
     }
 }
+
+/// One pixel of the source-over blend of premultiplied BGRA `src` onto straight RGBA `dst`, straight from its
+/// definition. The drawing code must match it exactly.
+priv fn blended_pixel(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let a = src[3].to_u32()
+    if a == 0 { return dst }
+    let under = dst[3].to_u32() * (255 - a)
+    let alpha = a * 255 + under
+    let out: [u8; 4] = [src[2], src[1], src[0], ((alpha + 127) / 255).to_u8()]
+    for i in 0u64..3 {
+        let sum = out[i].to_u32() * 65_025 + dst[i].to_u32() * under
+        out[i] = std.num.min((sum + alpha / 2) / alpha, 255).to_u8()
+    }
+    out
+}
+
+/// `bytes[i..i + 4]`.
+priv fn four(bytes: [u8], i: u64) -> [u8; 4] {
+    [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+}
+
+/// What drawing the row `src` over `dst` must give.
+priv fn expected_row(format: ShmFormat, src: [u8], dst: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for px in 0..src.len / 4 {
+        let from = four(src, px * 4)
+        let pixel: [u8; 4] = match format {
+            .Xrgb8888 => [from[2], from[1], from[0], 255],
+            .Argb8888 => blended_pixel(from, four(dst, px * 4)),
+        }
+        out.push_bytes(pixel)
+    }
+    out
+}
+
+/// `len` bytes that differ from their neighbours, from `seed` on.
+priv fn noise(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = seed.to_u32() + 1
+    for _ in 0..len {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        out.push((x >> 24).to_u8())
+    }
+    out
+}
+
+/// The alpha of pixel `px` in one of several rows: opaque, transparent, all translucent, a lone odd pixel among
+/// opaque or transparent ones, and all three mixed.
+priv fn alpha_for(pattern: u64, px: u64) -> u8 {
+    match pattern {
+        0 => 255,
+        1 => 0,
+        2 => (px * 37 % 254 + 1).to_u8(),
+        3 => if px % 8 == 7 { 254 } else { 255 },
+        4 => if px % 8 == 0 { 1 } else { 0 },
+        5 => if px % 8 == 3 { 0 } else { 255 },
+        _ => match px % 3 { 0 => 255, 1 => 128, _ => 0 },
+    }
+}
+
+test "rows of every width and alpha pattern draw exactly as pixel by pixel" {
+    for width in 1u64..=40 {
+        for pattern in 0u64..7 {
+            let src = noise(width * 4, width * 7 + pattern)
+            for px in 0..width { src[px * 4 + 3] = alpha_for(pattern, px) }
+            let under = noise(width * 4, 1000 + width)
+
+            let blended = under.clone()
+            blend_row(src, mut blended.slice_mut(0, width * 4))
+            assert blended == expected_row(.Argb8888, src, under)
+
+            let copied = under.clone()
+            copy_opaque_row(src, mut copied.slice_mut(0, width * 4))
+            assert copied == expected_row(.Xrgb8888, src, under)
+        }
+    }
+}
+
+test "every alpha and colour blends exactly over transparent, translucent and opaque canvases" {
+    for under_alpha in [0u8, 1, 128, 254, 255] {
+        for a in 0u64..256 {
+            // Every colour, also those above the alpha, which clamp.
+            let src: Vec<u8> = []
+            let under: Vec<u8> = []
+            for c in 0u64..256 {
+                let s: [u8; 4] = [c.to_u8(), (255 - c).to_u8(), (c * 7 % 256).to_u8(), a.to_u8()]
+                let d: [u8; 4] = [(c * 3 % 256).to_u8(), c.to_u8(), (255 - c).to_u8(), under_alpha]
+                src.push_bytes(s)
+                under.push_bytes(d)
+            }
+            let out = under.clone()
+            blend_row(src, mut out.slice_mut(0, 1024))
+            assert out == expected_row(.Argb8888, src, under)
+        }
+    }
+}
+
+test "a clipped, padded buffer draws the same from a descriptor as from bytes, and only inside its rectangle" {
+    provide { std.sys.SystemFs, bwl.ScmSys } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        // 31x9 pixels at offset 12 with 5 pixels of padding a row, the last row without any.
+        let (w, h, stride, offset) = (31u64, 9u64, 144u64, 12u64)
+        let data = noise(offset + (h - 1) * stride + w * 4, 5)
+        for y in 0..h {
+            for x in 0..w { data[offset + y * stride + x * 4 + 3] = alpha_for(y % 7, x) }
+        }
+        let size = data.len().to_i32()
+        let file = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-span", data.view_of(), true)?, size)?
+        let memory = s.create_pool_bytes(data.clone())?
+        let bg = noise(40 * 12 * 4, 9)
+        for format in [0u32, 1] {
+            let from_file = s.create_buffer(file, 12, 31, 9, 144, format)?
+            let from_memory = s.create_buffer(memory, 12, 31, 9, 144, format)?
+            for (at_x, at_y) in [(3i32, 2i32), (-5, -4), (27, 7), (0, 11), (39, 0), (-30, -8)] {
+                let expected = PixelCanvas { width: 40, height: 12, rgba: bg.clone() }
+                for y in 0i32..9 {
+                    for x in 0i32..31 {
+                        let (cx, cy) = (at_x + x, at_y + y)
+                        if cx < 0 || cx >= 40 || cy < 0 || cy >= 12 { continue }
+                        let to = (cy.to_u64() * 40 + cx.to_u64()) * 4
+                        let from = offset + y.to_u64() * stride + x.to_u64() * 4
+                        let .Some(fmt) = ShmFormat.from_wl(format) else { continue }
+                        let px = expected_row(fmt, data.view_range(from, from + 4), bg.view_range(to, to + 4))
+                        for i in 0u64..4 { expected.rgba[to + i] = px[i] }
+                    }
+                }
+                for buf in [from_file, from_memory] {
+                    let canvas = PixelCanvas { width: 40, height: 12, rgba: bg.clone() }
+                    s.blit_buffer(buf, mut canvas, at_x, at_y)?
+                    assert canvas == expected
+                }
+            }
+        }
+    }
+}
+
+test "a buffer spanning more than one read draws every row" {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        // Three rows 40 MB apart in a sparse file: two of them exceed MAX_READ_BYTES.
+        let stride: u64 = 40_000_000
+        let client = memfd_from_bytes(c"bwl-shm-sparse", shm_words([0x00010203]).view_of(), false)?
+        defer std.os.close_quiet(move client)
+        std.os.ftruncate(mut client, 80_000_004)?
+        assert client.pwrite(shm_words([0x00040506]).view_of(), stride)? == 4
+        assert client.pwrite(shm_words([0x00070809]).view_of(), stride * 2)? == 4
+        let fd = std.sys.Fs.open("/proc/self/fd/${client.borrow().raw_fd()}", .Read)?
+        let pool = s.create_pool_fd(move fd, 80_000_004)?
+        let buf = s.create_buffer(pool, 0, 1, 3, 40_000_000, 1)?
+        let layers: [CompositeItem; 1] = [CompositeItem { buffer: buf, x: 0, y: 0 }]
+        let before = std.perf.heap_bytes()
+        assert s.composite_layers(1, 3, layers)?.rgba == [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]
+        assert std.perf.heap_bytes() - before < MAX_READ_BYTES + 4096
+    }
+}
+
+/// Prints the fastest and median of `times`, in nanoseconds. Shown by `blood test --release --show-output`.
+priv fn report_latency(what: str, times: [u64]) needs { std.sys.Stdio } {
+    let sorted = times.to_vec()
+    sorted.sort()
+    std.sys.Stdio.eprintln("$what: min ${sorted[0] / 1000} us, median ${sorted[sorted.len() / 2] / 1000} us")
+}
+
+test "latency of compositing a 1280x800 Argb8888 window, opaque inside a translucent 4 px border" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, bwl.ScmSys } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let data: Vec<u8> = Vec.with_capacity(4_096_000)
+        for y in 0u64..800 {
+            for x in 0u64..1280 {
+                let edge = x < 4 || y < 4 || x >= 1276 || y >= 796
+                let px: [u8; 4] = if edge { [10, 20, 30, 128] } else { [(x % 256).to_u8(), (y % 256).to_u8(), 77, 255] }
+                data.push_bytes(px)
+            }
+        }
+        let pool = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-latency", data.view_of(), true)?, 4_096_000)?
+        let buf = s.create_buffer(pool, 0, 1280, 800, 5120, 0)?
+        let layers: [CompositeItem; 1] = [CompositeItem { buffer: buf, x: 0, y: 0 }]
+        let times: Vec<u64> = []
+        for _ in 0u64..20 {
+            let start = std.perf.now_ns()
+            let canvas = s.composite_layers(1280, 800, layers)?
+            times.push(std.perf.now_ns() - start)
+            assert pixel_at(canvas, 0, 0) == (60, 40, 20, 128)
+            assert pixel_at(canvas, 700, 400) == (77, 144, 188, 255)
+        }
+        report_latency("composite_layers 1280x800 Argb8888", times)
+    }
+}

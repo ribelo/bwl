@@ -651,3 +651,32 @@ test "client: the socket path comes from WAYLAND_DISPLAY and XDG_RUNTIME_DIR" {
         }
     }
 }
+
+test "to_xrgb swaps red and blue of every pixel and drops its alpha, at every width" {
+    for width in 0u64..=40 {
+        let rgba: Vec<u8> = []
+        let expected: Vec<u8> = []
+        for px in 0..width {
+            let (r, g, b) = ((px * 5 + 1).to_u8(), (px * 3 + 100).to_u8(), (255 - px).to_u8())
+            let from: [u8; 4] = [r, g, b, (px * 6).to_u8()]
+            let to: [u8; 4] = [b, g, r, 255]
+            rgba.push_bytes(from)
+            expected.push_bytes(to)
+        }
+        assert to_xrgb(rgba) == expected
+    }
+}
+
+test "latency of converting a 1920x1080 frame to XRGB" {
+    provide { std.sys.SystemStdio } {
+        let frame = PixelCanvas.new_solid(1920, 1080, 1, 2, 3, 255)
+        let times: Vec<u64> = []
+        for _ in 0u64..20 {
+            let start = std.perf.now_ns()
+            let out = to_xrgb(frame.rgba)
+            times.push(std.perf.now_ns() - start)
+            assert four(out, 4_000_000) == [3, 2, 1, 255]
+        }
+        report_latency("to_xrgb 1920x1080", times)
+    }
+}
