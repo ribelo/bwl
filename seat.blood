@@ -1,0 +1,933 @@
+/// `wl_seat` state: keyboard, pointer, `zwp_text_input_v3` and clipboard focus, with no I/O.
+///
+/// Every method appends the events it causes to a caller's `Vec<SeatAction>`, in the order they must
+/// reach the wire; the compositor encodes them. Focus is recorded per client whether or not that
+/// client has bound any seat object yet, and an object registered later is brought up to date.
+///
+/// [[FocusPolicy]] decides whether clients share one seat focus or each hold their own.
+namespace bwl
+
+/// Most bytes one `TextInputCommit` carries. A `libwayland` client reads messages of at most 4096
+/// bytes, so [[SeatState.inject_utf8_text]] splits longer text.
+pub const TEXT_COMMIT_MAX_BYTES: u64 = 4000
+
+/// Who may hold focus at the same time.
+@derive(Copy, std.Eq, std.Show)
+pub enum FocusPolicy {
+    /// One client has the keyboard and one the pointer, as on a desktop. Pressed keys and modifiers
+    /// belong to the seat and follow the focus.
+    SingleActive
+    /// Every client believes it is focused: each has its own focus, pressed keys and modifiers, and
+    /// nothing sent to one client shows at another.
+    PerClientSpoofed
+}
+
+/// The arguments of `wl_keyboard.modifiers`: real modifier masks of [[MINIMAL_XKB_KEYMAP]]
+/// (Shift 1, Lock 2, Control 4, Mod1/Alt 8, Mod4/Super 64).
+@derive(Copy, std.Eq, std.Show)
+pub struct ModifierState {
+    pub depressed: u32
+    pub latched: u32
+    pub locked: u32
+    pub group: u32
+}
+
+/// One event for one protocol object of one client.
+@derive(std.Eq, std.Show)
+pub enum SeatAction {
+    KeyboardLeave { client_id: u64, keyboard_obj: u32, serial: u32, surface_obj: u32 }
+    KeyboardEnter { client_id: u64, keyboard_obj: u32, serial: u32, surface_obj: u32, keys: Vec<u32> }
+    KeyboardKey { client_id: u64, keyboard_obj: u32, serial: u32, time_ms: u32, key: u32, state: u32 }
+    KeyboardModifiers { client_id: u64, keyboard_obj: u32, serial: u32, mods: ModifierState }
+    PointerLeave { client_id: u64, pointer_obj: u32, serial: u32, surface_obj: u32 }
+    PointerEnter { client_id: u64, pointer_obj: u32, serial: u32, surface_obj: u32, sx: Fixed, sy: Fixed }
+    PointerMotion { client_id: u64, pointer_obj: u32, time_ms: u32, sx: Fixed, sy: Fixed }
+    PointerButton { client_id: u64, pointer_obj: u32, serial: u32, time_ms: u32, button: u32, state: u32 }
+    PointerAxis { client_id: u64, pointer_obj: u32, time_ms: u32, axis: u32, value: Fixed }
+    /// `wl_pointer.frame`, which exists since version 5: skip it for an older object.
+    PointerFrame { client_id: u64, pointer_obj: u32 }
+    TextInputEnter { client_id: u64, text_input_obj: u32, surface_obj: u32 }
+    TextInputLeave { client_id: u64, text_input_obj: u32, surface_obj: u32 }
+    /// `commit_string(text)` followed by `done(serial)`.
+    TextInputCommit { client_id: u64, text_input_obj: u32, text: str, serial: u32 }
+    /// A new `wl_data_offer` with these types, made the selection; no types means `selection(null)`.
+    ClipboardOffer { client_id: u64, data_device_obj: u32, mime_types: Vec<str> }
+    /// `wl_data_source.cancelled`: the source is no longer the selection.
+    ClipboardSourceCancelled { client_id: u64, source_obj: u32 }
+}
+
+/// A clipboard selection a client owns: its bytes come from `wl_data_source.send`.
+@derive(std.Eq, std.Show)
+pub struct SelectionSource {
+    pub client_id: u64
+    pub source_obj: u32
+    pub mime_types: Vec<str>
+}
+
+/// The one selection every client pastes from. `contents` is empty while `source` is set.
+priv struct ClipboardState {
+    contents: Map<str, Vec<u8>>
+    source: Option<SelectionSource>
+}
+
+/// A client's protocol object.
+@derive(Copy, std.Eq)
+priv struct SeatObject {
+    client_id: u64
+    obj: u32
+}
+
+@derive(Copy)
+priv struct KeyboardFocus {
+    client_id: u64
+    surface_id: u64
+    surface_obj: u32
+}
+
+/// Pointer focus and the last position sent to it.
+@derive(Copy)
+priv struct PointerFocus {
+    client_id: u64
+    surface_id: u64
+    surface_obj: u32
+    sx: Fixed
+    sy: Fixed
+}
+
+/// Pressed keys and modifiers of one virtual keyboard.
+priv struct KeyState {
+    /// The client it belongs to; `.None` for the seat-wide one of `SingleActive`.
+    client_id: Option<u64>
+    pressed: Vec<u32>
+    mods: ModifierState
+}
+
+@derive(Copy)
+priv struct TextInput {
+    client_id: u64
+    obj: u32
+    enabled: bool
+    /// What the next `commit` makes of `enabled`.
+    pending_enable: bool
+    /// How many commits the client issued, which `done` echoes.
+    commit_serial: u32
+    /// `(surface_id, surface_obj)` of the last `enter`.
+    focused_surface: Option<(u64, u32)>
+}
+
+/// The seat of one compositor.
+pub struct SeatState {
+    pub policy: FocusPolicy
+    priv last_serial: u32
+    priv keyboards: Vec<SeatObject>
+    priv pointers: Vec<SeatObject>
+    priv data_devices: Vec<SeatObject>
+    priv text_inputs: Vec<TextInput>
+    /// At most one entry a client, and at most one in all under `SingleActive`.
+    priv keyboard_focus: Vec<KeyboardFocus>
+    /// Bounded as `keyboard_focus` is.
+    priv pointer_focus: Vec<PointerFocus>
+    priv key_states: Vec<KeyState>
+    priv clipboard: ClipboardState
+}
+
+/// A seat with no objects, no focus and an empty clipboard.
+pub fn SeatState.new(policy: FocusPolicy) -> SeatState {
+    SeatState {
+        policy,
+        last_serial: 0,
+        keyboards: [],
+        pointers: [],
+        data_devices: [],
+        text_inputs: [],
+        keyboard_focus: [],
+        pointer_focus: [],
+        key_states: [],
+        clipboard: ClipboardState { contents: Map.new(), source: .None },
+    }
+}
+
+/// The next event serial: increasing, wrapping past `u32.MAX`, never 0.
+@overflow(wrap)
+pub fn SeatState.next_serial(mut s: SeatState) -> u32 {
+    s.last_serial += 1
+    if s.last_serial == 0 {
+        s.last_serial = 1
+    }
+    s.last_serial
+}
+
+/// Adds a `wl_keyboard`. If its client already has the focus, the object is entered at once.
+pub fn SeatState.register_keyboard(mut s: SeatState, client_id: u64, keyboard_obj: u32, mut out: Vec<SeatAction>) {
+    let object = SeatObject { client_id, obj: keyboard_obj }
+    s.keyboards.push(object)
+    if s.keyboard_focus.find_index({ f => f.client_id == client_id }) is .Some(at) {
+        let focus = s.keyboard_focus[at]
+        s.enter_keyboard(object, focus.surface_obj, mut out)
+    }
+}
+
+pub fn SeatState.unregister_keyboard(mut s: SeatState, client_id: u64, keyboard_obj: u32) {
+    s.keyboards.retain({ k => !k.is(client_id, keyboard_obj) })
+}
+
+/// Adds a `wl_pointer`. If the pointer is already in one of its client's surfaces, the object is
+/// entered at once.
+pub fn SeatState.register_pointer(mut s: SeatState, client_id: u64, pointer_obj: u32, mut out: Vec<SeatAction>) {
+    s.pointers.push(SeatObject { client_id, obj: pointer_obj })
+    if s.pointer_focus.find_index({ f => f.client_id == client_id }) is .Some(at) {
+        let focus = s.pointer_focus[at]
+        let serial = s.next_serial()
+        out.push(.PointerEnter {
+            client_id, pointer_obj, serial, surface_obj: focus.surface_obj, sx: focus.sx, sy: focus.sy,
+        })
+        out.push(.PointerFrame { client_id, pointer_obj })
+    }
+}
+
+pub fn SeatState.unregister_pointer(mut s: SeatState, client_id: u64, pointer_obj: u32) {
+    s.pointers.retain({ p => !p.is(client_id, pointer_obj) })
+}
+
+/// Adds a disabled `zwp_text_input_v3`. If its client already has the keyboard focus, the object is
+/// entered at once.
+pub fn SeatState.register_text_input(mut s: SeatState, client_id: u64, text_input_obj: u32, mut out: Vec<SeatAction>) {
+    let focused = match s.keyboard_focus.find_index({ f => f.client_id == client_id }) {
+        .Some(at) => {
+            let focus = s.keyboard_focus[at]
+            out.push(.TextInputEnter { client_id, text_input_obj, surface_obj: focus.surface_obj })
+            Option<(u64, u32)>.Some((focus.surface_id, focus.surface_obj))
+        }
+        .None => Option<(u64, u32)>.None
+    }
+    s.text_inputs.push(TextInput {
+        client_id,
+        obj: text_input_obj,
+        enabled: false,
+        pending_enable: false,
+        commit_serial: 0,
+        focused_surface: focused,
+    })
+}
+
+pub fn SeatState.unregister_text_input(mut s: SeatState, client_id: u64, text_input_obj: u32) {
+    s.text_inputs.retain({ t => t.client_id != client_id || t.obj != text_input_obj })
+}
+
+/// Adds a `wl_data_device` and offers it the current selection, if there is one its client may see.
+pub fn SeatState.register_data_device(mut s: SeatState, client_id: u64, data_device_obj: u32, mut out: Vec<SeatAction>) {
+    s.data_devices.push(SeatObject { client_id, obj: data_device_obj })
+    let mime_types = s.clipboard_mimes()
+    if !mime_types.is_empty() && s.sees_selection(client_id) {
+        out.push(.ClipboardOffer { client_id, data_device_obj, mime_types: move mime_types })
+    }
+}
+
+pub fn SeatState.unregister_data_device(mut s: SeatState, client_id: u64, data_device_obj: u32) {
+    s.data_devices.retain({ d => !d.is(client_id, data_device_obj) })
+}
+
+/// Forgets a disconnected client: its objects, its focus and its selection. Returns whether the
+/// selection was lost, in which case [[SeatState.publish_selection]] tells the other clients.
+pub fn SeatState.remove_client(mut s: SeatState, client_id: u64) -> bool {
+    s.keyboards.retain({ k => k.client_id != client_id })
+    s.pointers.retain({ p => p.client_id != client_id })
+    s.data_devices.retain({ d => d.client_id != client_id })
+    s.text_inputs.retain({ t => t.client_id != client_id })
+    s.keyboard_focus.retain({ f => f.client_id != client_id })
+    s.pointer_focus.retain({ f => f.client_id != client_id })
+    s.key_states.retain({ k => k.client_id != .Some(client_id) })
+    let owned = match s.clipboard.source {
+        .Some(source) => source.client_id == client_id
+        .None => false
+    }
+    if owned {
+        s.clipboard.source = .None
+    }
+    owned
+}
+
+/// Forgets a destroyed surface. No `leave` is sent: the client destroyed the object it would name.
+pub fn SeatState.remove_surface(mut s: SeatState, surface_id: u64) {
+    s.keyboard_focus.retain({ f => f.surface_id != surface_id })
+    s.pointer_focus.retain({ f => f.surface_id != surface_id })
+    for i in 0..s.text_inputs.len() {
+        if s.text_inputs[i].focused_surface is .Some(focused) {
+            if focused.0 == surface_id {
+                s.text_inputs[i].blur()
+            }
+        }
+    }
+}
+
+/// Gives `client_id` the keyboard and text-input focus on a surface; does nothing if it has it.
+///
+/// The previous focus is left first: anyone's under `SingleActive`, only this client's own under
+/// `PerClientSpoofed`. Under `SingleActive` a client gaining focus is offered the selection just
+/// before the enter, as `wl_data_device.selection` requires.
+pub fn SeatState.focus_keyboard(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, mut out: Vec<SeatAction>) {
+    let previous = s.keyboard_focus.find_index({ f => s.shares_focus(f.client_id, client_id) })
+    let gained = if previous is .Some(at) {
+        let old = s.keyboard_focus[at]
+        if old.client_id == client_id && old.surface_id == surface_id {
+            return
+        }
+        s.leave_keyboard(old, mut out)
+        s.keyboard_focus[at] = KeyboardFocus { client_id, surface_id, surface_obj }
+        old.client_id != client_id
+    } else {
+        s.keyboard_focus.push(KeyboardFocus { client_id, surface_id, surface_obj })
+        true
+    }
+    if gained && s.policy == .SingleActive {
+        s.publish_selection(mut out)
+    }
+    for i in 0..s.keyboards.len() {
+        let keyboard = s.keyboards[i]
+        if keyboard.client_id == client_id {
+            s.enter_keyboard(keyboard, surface_obj, mut out)
+        }
+    }
+    for i in 0..s.text_inputs.len() {
+        if s.text_inputs[i].client_id == client_id {
+            s.text_inputs[i].focused_surface = .Some((surface_id, surface_obj))
+            out.push(.TextInputEnter { client_id, text_input_obj: s.text_inputs[i].obj, surface_obj })
+        }
+    }
+}
+
+/// Presses or releases an evdev key on a surface, focusing it first. Pressing a pressed key or
+/// releasing a released one sends nothing. A modifier key does not change the modifiers by itself:
+/// follow it with [[SeatState.send_modifiers]].
+pub fn SeatState.send_key(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, key: u32, pressed: bool, mut out: Vec<SeatAction>) {
+    s.focus_keyboard(client_id, surface_id, surface_obj, mut out)
+    let at = s.key_state_at(client_id)
+    let held = s.key_states[at].pressed.find_index({ k => k == key })
+    if held.is_some() == pressed {
+        return
+    }
+    let state = if held is .Some(held_at) {
+        let _ = s.key_states[at].pressed.try_remove(held_at)
+        bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_RELEASED
+    } else {
+        s.key_states[at].pressed.push(key)
+        bwl.proto.wayland.WL_KEYBOARD_KEY_STATE_PRESSED
+    }
+    let serial = s.next_serial()
+    for k in s.keyboards {
+        if k.client_id == client_id {
+            out.push(.KeyboardKey { client_id, keyboard_obj: k.obj, serial, time_ms, key, state })
+        }
+    }
+}
+
+/// Sets the modifiers of `client_id`'s keyboard, which is the whole seat's under `SingleActive`, and
+/// tells whoever has that keyboard's focus. An unfocused client learns them when it is entered.
+pub fn SeatState.send_modifiers(mut s: SeatState, client_id: u64, mods: ModifierState, mut out: Vec<SeatAction>) {
+    let at = s.key_state_at(client_id)
+    s.key_states[at].mods = mods
+    let .Some(focus_at) = s.keyboard_focus.find_index({ f => s.shares_focus(f.client_id, client_id) }) else { return }
+    let target = s.keyboard_focus[focus_at].client_id
+    let serial = s.next_serial()
+    for k in s.keyboards {
+        if k.client_id == target {
+            out.push(.KeyboardModifiers { client_id: target, keyboard_obj: k.obj, serial, mods })
+        }
+    }
+}
+
+/// Moves the pointer to `(sx, sy)` of a surface, entering it first.
+pub fn SeatState.send_pointer_move(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, sx: Fixed, sy: Fixed, mut out: Vec<SeatAction>) {
+    s.enter_pointer(PointerFocus { client_id, surface_id, surface_obj, sx, sy }, mut out)
+    s.push_motion(client_id, time_ms, sx, sy, mut out)
+}
+
+/// Presses or releases an evdev button at `(sx, sy)` of a surface, moving the pointer there first.
+pub fn SeatState.send_pointer_button(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, button: u32, pressed: bool, sx: Fixed, sy: Fixed, mut out: Vec<SeatAction>) {
+    s.place_pointer(PointerFocus { client_id, surface_id, surface_obj, sx, sy }, time_ms, mut out)
+    let state = if pressed {
+        bwl.proto.wayland.WL_POINTER_BUTTON_STATE_PRESSED
+    } else {
+        bwl.proto.wayland.WL_POINTER_BUTTON_STATE_RELEASED
+    }
+    let serial = s.next_serial()
+    for p in s.pointers {
+        if p.client_id == client_id {
+            out.push(.PointerButton { client_id, pointer_obj: p.obj, serial, time_ms, button, state })
+            out.push(.PointerFrame { client_id, pointer_obj: p.obj })
+        }
+    }
+}
+
+/// Scrolls by `(dx, dy)` at `(sx, sy)` of a surface, moving the pointer there first.
+pub fn SeatState.send_pointer_scroll(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, dx: Fixed, dy: Fixed, sx: Fixed, sy: Fixed, mut out: Vec<SeatAction>) {
+    s.place_pointer(PointerFocus { client_id, surface_id, surface_obj, sx, sy }, time_ms, mut out)
+    for p in s.pointers {
+        if p.client_id == client_id {
+            let pointer_obj = p.obj
+            if dy.raw != 0 {
+                let axis = bwl.proto.wayland.WL_POINTER_AXIS_VERTICAL_SCROLL
+                out.push(.PointerAxis { client_id, pointer_obj, time_ms, axis, value: dy })
+            }
+            if dx.raw != 0 {
+                let axis = bwl.proto.wayland.WL_POINTER_AXIS_HORIZONTAL_SCROLL
+                out.push(.PointerAxis { client_id, pointer_obj, time_ms, axis, value: dx })
+            }
+            out.push(.PointerFrame { client_id, pointer_obj })
+        }
+    }
+}
+
+/// Handles `zwp_text_input_v3.enable`; it applies at the next commit.
+pub fn SeatState.text_input_enable(mut s: SeatState, client_id: u64, text_input_obj: u32) {
+    s.set_pending_enable(client_id, text_input_obj, true)
+}
+
+/// Handles `zwp_text_input_v3.disable`; it applies at the next commit.
+pub fn SeatState.text_input_disable(mut s: SeatState, client_id: u64, text_input_obj: u32) {
+    s.set_pending_enable(client_id, text_input_obj, false)
+}
+
+/// Handles `zwp_text_input_v3.commit`. Every commit counts towards the serial. Enabling a second
+/// text input of a client while another is enabled is ignored, as the protocol requires.
+pub fn SeatState.text_input_commit(mut s: SeatState, client_id: u64, text_input_obj: u32) {
+    let .Some(at) = s.text_input_at(client_id, text_input_obj) else { return }
+    s.text_inputs[at].commit_serial = s.text_inputs[at].commit_serial.wrapping_add(1)
+    let other = s.text_inputs.find_index({ t => t.client_id == client_id && t.enabled && t.obj != text_input_obj })
+    if other.is_some() {
+        s.text_inputs[at].pending_enable = false
+    }
+    s.text_inputs[at].enabled = s.text_inputs[at].pending_enable
+}
+
+/// Types `text` through the client's enabled text input, focusing the surface first. Returns false
+/// if the client has none, so the caller can paste or send keys instead.
+///
+/// A client enables its text input only in answer to `enter`, so the call that first focuses a
+/// surface returns false. `text` must hold no NUL, which a Wayland string cannot carry.
+pub fn SeatState.inject_utf8_text(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, text: str, mut out: Vec<SeatAction>) -> bool {
+    s.focus_keyboard(client_id, surface_id, surface_obj, mut out)
+    let .Some(at) = s.text_inputs.find_index({ t => t.client_id == client_id && t.enabled }) else { return false }
+    let input = s.text_inputs[at]
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.floor_char_boundary(std.num.min(start + TEXT_COMMIT_MAX_BYTES, text.len()))
+        out.push(.TextInputCommit {
+            client_id, text_input_obj: input.obj, text: text[start..end].clone(), serial: input.commit_serial,
+        })
+        start = end
+    }
+    true
+}
+
+/// Makes `data`, under the one type `mime`, the whole selection.
+pub fn SeatState.set_compositor_clipboard(mut s: SeatState, mime: str, move data: Vec<u8>, mut out: Vec<SeatAction>) {
+    let contents: Map<str, Vec<u8>> = Map.new()
+    contents.insert(mime.clone(), move data)
+    s.set_compositor_contents(move contents, mut out)
+}
+
+/// Makes `contents` (type to bytes) the selection: the same thing in every type a client may ask for.
+/// Empty `contents` clear the selection.
+pub fn SeatState.set_compositor_contents(mut s: SeatState, move contents: Map<str, Vec<u8>>, mut out: Vec<SeatAction>) {
+    s.cancel_source(mut out)
+    s.clipboard.contents = move contents
+    s.publish_selection(mut out)
+}
+
+/// Handles `wl_data_device.set_selection` with a source. The caller decides whether the client may
+/// (a desktop checks the request's serial).
+pub fn SeatState.set_client_selection(mut s: SeatState, client_id: u64, source_obj: u32, move mimes: Vec<str>, mut out: Vec<SeatAction>) {
+    let same = s.owns_selection(client_id, source_obj)
+    if !same {
+        s.cancel_source(mut out)
+    }
+    s.clipboard.contents.clear()
+    s.clipboard.source = .Some(SelectionSource { client_id, source_obj, mime_types: move mimes })
+    s.publish_selection(mut out)
+}
+
+/// Handles the destruction of a `wl_data_source`: if it was the selection, there is none now.
+pub fn SeatState.remove_data_source(mut s: SeatState, client_id: u64, source_obj: u32, mut out: Vec<SeatAction>) {
+    if s.owns_selection(client_id, source_obj) {
+        s.clipboard.source = .None
+        s.publish_selection(mut out)
+    }
+}
+
+/// The compositor-owned bytes of type `mime`; `.None` while a client owns the selection.
+pub fn SeatState.get_compositor_clipboard(s: SeatState, mime: str) -> Option<view Vec<u8>> {
+    s.clipboard.contents.get_view(mime)
+}
+
+/// The client that owns the selection, which a `wl_data_offer.receive` is forwarded to.
+pub fn SeatState.client_selection(s: SeatState) -> Option<SelectionSource> {
+    s.clipboard.source.clone()
+}
+
+/// The types the selection is offered in, whoever owns it.
+pub fn SeatState.clipboard_mimes(s: SeatState) -> Vec<str> {
+    match s.clipboard.source {
+        .Some(source) => source.mime_types.clone()
+        .None => s.clipboard.contents.keys()
+    }
+}
+
+/// Offers the selection to every data device that may see it: all of them under
+/// `PerClientSpoofed`, the focused client's under `SingleActive`.
+pub fn SeatState.publish_selection(s: SeatState, mut out: Vec<SeatAction>) {
+    for d in s.data_devices {
+        if s.sees_selection(d.client_id) {
+            out.push(.ClipboardOffer { client_id: d.client_id, data_device_obj: d.obj, mime_types: s.clipboard_mimes() })
+        }
+    }
+}
+
+priv fn SeatObject.is(o: SeatObject, client_id: u64, obj: u32) -> bool {
+    o.client_id == client_id && o.obj == obj
+}
+
+/// Whether focus at `holder` must end for `client_id` to gain it.
+priv fn SeatState.shares_focus(s: SeatState, holder: u64, client_id: u64) -> bool {
+    s.policy == .SingleActive || holder == client_id
+}
+
+priv fn SeatState.sees_selection(s: SeatState, client_id: u64) -> bool {
+    s.policy == .PerClientSpoofed || s.keyboard_focus.find_index({ f => f.client_id == client_id }).is_some()
+}
+
+/// Index of the pressed keys and modifiers `client_id` types with, created on first use.
+priv fn SeatState.key_state_at(mut s: SeatState, client_id: u64) -> u64 {
+    let owner: Option<u64> = match s.policy {
+        .SingleActive => .None
+        .PerClientSpoofed => .Some(client_id)
+    }
+    if s.key_states.find_index({ k => k.client_id == owner }) is .Some(at) {
+        return at
+    }
+    let mods = ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
+    s.key_states.push(KeyState { client_id: owner, pressed: [], mods })
+    s.key_states.len() - 1
+}
+
+priv fn SeatState.enter_keyboard(mut s: SeatState, keyboard: SeatObject, surface_obj: u32, mut out: Vec<SeatAction>) {
+    let client_id = keyboard.client_id
+    let keyboard_obj = keyboard.obj
+    let at = s.key_state_at(client_id)
+    let keys = s.key_states[at].pressed.clone()
+    let mods = s.key_states[at].mods
+    let entered = s.next_serial()
+    out.push(.KeyboardEnter { client_id, keyboard_obj, serial: entered, surface_obj, keys: move keys })
+    let serial = s.next_serial()
+    out.push(.KeyboardModifiers { client_id, keyboard_obj, serial, mods })
+}
+
+/// Sends the leaves of `focus`; the caller replaces its entry.
+priv fn SeatState.leave_keyboard(mut s: SeatState, focus: KeyboardFocus, mut out: Vec<SeatAction>) {
+    let client_id = focus.client_id
+    let surface_obj = focus.surface_obj
+    let serial = s.next_serial()
+    for k in s.keyboards {
+        if k.client_id == client_id {
+            out.push(.KeyboardLeave { client_id, keyboard_obj: k.obj, serial, surface_obj })
+        }
+    }
+    for i in 0..s.text_inputs.len() {
+        if s.text_inputs[i].client_id == client_id {
+            s.text_inputs[i].blur()
+            out.push(.TextInputLeave { client_id, text_input_obj: s.text_inputs[i].obj, surface_obj })
+        }
+    }
+}
+
+/// Enters `target` unless the pointer is in that surface already. Returns whether it entered.
+priv fn SeatState.enter_pointer(mut s: SeatState, target: PointerFocus, mut out: Vec<SeatAction>) -> bool {
+    let client_id = target.client_id
+    if s.pointer_focus.find_index({ f => s.shares_focus(f.client_id, client_id) }) is .Some(at) {
+        let old = s.pointer_focus[at]
+        if old.client_id == client_id && old.surface_id == target.surface_id {
+            return false
+        }
+        let serial = s.next_serial()
+        for p in s.pointers {
+            if p.client_id == old.client_id {
+                out.push(.PointerLeave { client_id: old.client_id, pointer_obj: p.obj, serial, surface_obj: old.surface_obj })
+                // A leave and an enter for one client form one frame, which the enter closes.
+                if old.client_id != client_id {
+                    out.push(.PointerFrame { client_id: old.client_id, pointer_obj: p.obj })
+                }
+            }
+        }
+        s.pointer_focus[at] = target
+    } else {
+        s.pointer_focus.push(target)
+    }
+    let serial = s.next_serial()
+    for p in s.pointers {
+        if p.client_id == client_id {
+            out.push(.PointerEnter {
+                client_id, pointer_obj: p.obj, serial, surface_obj: target.surface_obj, sx: target.sx, sy: target.sy,
+            })
+            out.push(.PointerFrame { client_id, pointer_obj: p.obj })
+        }
+    }
+    true
+}
+
+/// Brings the pointer to `target`: enters its surface, or moves within it if the position differs.
+priv fn SeatState.place_pointer(mut s: SeatState, target: PointerFocus, time_ms: u32, mut out: Vec<SeatAction>) {
+    if s.enter_pointer(target, mut out) {
+        return
+    }
+    let at_target = s.pointer_focus.find_index({ f =>
+        f.client_id == target.client_id && f.sx == target.sx && f.sy == target.sy
+    })
+    if at_target.is_none() {
+        s.push_motion(target.client_id, time_ms, target.sx, target.sy, mut out)
+    }
+}
+
+/// Moves the pointer within the surface of `client_id` it is in.
+priv fn SeatState.push_motion(mut s: SeatState, client_id: u64, time_ms: u32, sx: Fixed, sy: Fixed, mut out: Vec<SeatAction>) {
+    if s.pointer_focus.find_index({ f => f.client_id == client_id }) is .Some(at) {
+        s.pointer_focus[at].sx = sx
+        s.pointer_focus[at].sy = sy
+    }
+    for p in s.pointers {
+        if p.client_id == client_id {
+            out.push(.PointerMotion { client_id, pointer_obj: p.obj, time_ms, sx, sy })
+            out.push(.PointerFrame { client_id, pointer_obj: p.obj })
+        }
+    }
+}
+
+priv fn SeatState.text_input_at(s: SeatState, client_id: u64, text_input_obj: u32) -> Option<u64> {
+    s.text_inputs.find_index({ t => t.client_id == client_id && t.obj == text_input_obj })
+}
+
+/// Requests of a text input that is not entered are ignored, as the protocol requires.
+priv fn SeatState.set_pending_enable(mut s: SeatState, client_id: u64, text_input_obj: u32, enable: bool) {
+    if s.text_input_at(client_id, text_input_obj) is .Some(at) {
+        if s.text_inputs[at].focused_surface.is_some() {
+            s.text_inputs[at].pending_enable = enable
+        }
+    }
+}
+
+/// Ends the text input's focus, which also disables it until the client enables it anew.
+priv fn TextInput.blur(mut t: TextInput) {
+    t.enabled = false
+    t.pending_enable = false
+    t.focused_surface = .None
+}
+
+priv fn SeatState.owns_selection(s: SeatState, client_id: u64, source_obj: u32) -> bool {
+    match s.clipboard.source {
+        .Some(source) => source.client_id == client_id && source.source_obj == source_obj
+        .None => false
+    }
+}
+
+/// Drops a client-owned selection and tells its owner.
+priv fn SeatState.cancel_source(mut s: SeatState, mut out: Vec<SeatAction>) {
+    if s.clipboard.source is .Some(source) {
+        out.push(.ClipboardSourceCancelled { client_id: source.client_id, source_obj: source.source_obj })
+    }
+    s.clipboard.source = .None
+}
+
+/// The evdev keycode `wl_keyboard.key` carries for a key name (case-sensitive; letters are lower
+/// case). `Ctrl`, `Shift`, `Alt` and `Super` name the left key.
+pub fn evdev_key_from_name(name: str) -> Option<u32> {
+    match name {
+        "Escape" => .Some(1)
+        "BackSpace" => .Some(14)
+        "Tab" => .Some(15)
+        "Return" => .Some(28)
+        "Ctrl" => .Some(29)
+        "Shift" => .Some(42)
+        "Alt" => .Some(56)
+        "Space" => .Some(57)
+        "CapsLock" => .Some(58)
+        "Home" => .Some(102)
+        "Up" => .Some(103)
+        "PageUp" => .Some(104)
+        "Left" => .Some(105)
+        "Right" => .Some(106)
+        "End" => .Some(107)
+        "Down" => .Some(108)
+        "PageDown" => .Some(109)
+        "Insert" => .Some(110)
+        "Delete" => .Some(111)
+        "Super" => .Some(125)
+        "1" => .Some(2)
+        "2" => .Some(3)
+        "3" => .Some(4)
+        "4" => .Some(5)
+        "5" => .Some(6)
+        "6" => .Some(7)
+        "7" => .Some(8)
+        "8" => .Some(9)
+        "9" => .Some(10)
+        "0" => .Some(11)
+        "q" => .Some(16)
+        "w" => .Some(17)
+        "e" => .Some(18)
+        "r" => .Some(19)
+        "t" => .Some(20)
+        "y" => .Some(21)
+        "u" => .Some(22)
+        "i" => .Some(23)
+        "o" => .Some(24)
+        "p" => .Some(25)
+        "a" => .Some(30)
+        "s" => .Some(31)
+        "d" => .Some(32)
+        "f" => .Some(33)
+        "g" => .Some(34)
+        "h" => .Some(35)
+        "j" => .Some(36)
+        "k" => .Some(37)
+        "l" => .Some(38)
+        "z" => .Some(44)
+        "x" => .Some(45)
+        "c" => .Some(46)
+        "v" => .Some(47)
+        "b" => .Some(48)
+        "n" => .Some(49)
+        "m" => .Some(50)
+        "F1" => .Some(59)
+        "F2" => .Some(60)
+        "F3" => .Some(61)
+        "F4" => .Some(62)
+        "F5" => .Some(63)
+        "F6" => .Some(64)
+        "F7" => .Some(65)
+        "F8" => .Some(66)
+        "F9" => .Some(67)
+        "F10" => .Some(68)
+        "F11" => .Some(87)
+        "F12" => .Some(88)
+        _ => .None
+    }
+}
+
+/// A US keymap for `wl_keyboard.keymap` (format `xkb_v1`), written out so nothing depends on
+/// `libxkbcommon` or the XKB data files. Keycodes are evdev codes plus 8. The text holds no NUL; the
+/// descriptor sent to the client must end with one, and `size` counts it.
+pub const MINIMAL_XKB_KEYMAP: str = """
+xkb_keymap {
+xkb_keycodes "bwl" {
+    minimum = 8;
+    maximum = 255;
+    <ESC> = 9;
+    <AE01> = 10;
+    <AE02> = 11;
+    <AE03> = 12;
+    <AE04> = 13;
+    <AE05> = 14;
+    <AE06> = 15;
+    <AE07> = 16;
+    <AE08> = 17;
+    <AE09> = 18;
+    <AE10> = 19;
+    <AE11> = 20;
+    <AE12> = 21;
+    <BKSP> = 22;
+    <TAB> = 23;
+    <AD01> = 24;
+    <AD02> = 25;
+    <AD03> = 26;
+    <AD04> = 27;
+    <AD05> = 28;
+    <AD06> = 29;
+    <AD07> = 30;
+    <AD08> = 31;
+    <AD09> = 32;
+    <AD10> = 33;
+    <AD11> = 34;
+    <AD12> = 35;
+    <RTRN> = 36;
+    <LCTL> = 37;
+    <AC01> = 38;
+    <AC02> = 39;
+    <AC03> = 40;
+    <AC04> = 41;
+    <AC05> = 42;
+    <AC06> = 43;
+    <AC07> = 44;
+    <AC08> = 45;
+    <AC09> = 46;
+    <AC10> = 47;
+    <AC11> = 48;
+    <TLDE> = 49;
+    <LFSH> = 50;
+    <BKSL> = 51;
+    <AB01> = 52;
+    <AB02> = 53;
+    <AB03> = 54;
+    <AB04> = 55;
+    <AB05> = 56;
+    <AB06> = 57;
+    <AB07> = 58;
+    <AB08> = 59;
+    <AB09> = 60;
+    <AB10> = 61;
+    <RTSH> = 62;
+    <LALT> = 64;
+    <SPCE> = 65;
+    <CAPS> = 66;
+    <FK01> = 67;
+    <FK02> = 68;
+    <FK03> = 69;
+    <FK04> = 70;
+    <FK05> = 71;
+    <FK06> = 72;
+    <FK07> = 73;
+    <FK08> = 74;
+    <FK09> = 75;
+    <FK10> = 76;
+    <FK11> = 95;
+    <FK12> = 96;
+    <RCTL> = 105;
+    <RALT> = 108;
+    <HOME> = 110;
+    <UP> = 111;
+    <PGUP> = 112;
+    <LEFT> = 113;
+    <RGHT> = 114;
+    <END> = 115;
+    <DOWN> = 116;
+    <PGDN> = 117;
+    <INS> = 118;
+    <DELE> = 119;
+    <LWIN> = 133;
+    <RWIN> = 134;
+};
+xkb_types "bwl" {
+    virtual_modifiers Alt, Super;
+    type "ONE_LEVEL" {
+        modifiers = none;
+        level_name[Level1] = "Any";
+    };
+    type "TWO_LEVEL" {
+        modifiers = Shift;
+        map[Shift] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+    };
+    type "ALPHABETIC" {
+        modifiers = Shift + Lock;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Caps";
+    };
+};
+xkb_compat "bwl" {
+    virtual_modifiers Alt, Super;
+    interpret.useModMapMods = AnyLevel;
+    interpret.repeat = False;
+    interpret Shift_L + AnyOf(all) { action = SetMods(modifiers=Shift, clearLocks); };
+    interpret Shift_R + AnyOf(all) { action = SetMods(modifiers=Shift, clearLocks); };
+    interpret Control_L + AnyOf(all) { action = SetMods(modifiers=Control, clearLocks); };
+    interpret Control_R + AnyOf(all) { action = SetMods(modifiers=Control, clearLocks); };
+    interpret Caps_Lock + AnyOf(all) { action = LockMods(modifiers=Lock); };
+    interpret Alt_L + AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods, clearLocks); };
+    interpret Alt_R + AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods, clearLocks); };
+    interpret Super_L + AnyOf(all) { virtualModifier = Super; action = SetMods(modifiers=modMapMods, clearLocks); };
+    interpret Super_R + AnyOf(all) { virtualModifier = Super; action = SetMods(modifiers=modMapMods, clearLocks); };
+};
+xkb_symbols "bwl" {
+    name[Group1] = "English (US)";
+    key <ESC> { [ Escape ] };
+    key <BKSP> { [ BackSpace ] };
+    key <TAB> { [ Tab, ISO_Left_Tab ] };
+    key <RTRN> { [ Return ] };
+    key <LCTL> { [ Control_L ] };
+    key <RCTL> { [ Control_R ] };
+    key <LFSH> { [ Shift_L ] };
+    key <RTSH> { [ Shift_R ] };
+    key <LALT> { [ Alt_L ] };
+    key <RALT> { [ Alt_R ] };
+    key <LWIN> { [ Super_L ] };
+    key <RWIN> { [ Super_R ] };
+    key <CAPS> { [ Caps_Lock ] };
+    key <SPCE> { [ space ] };
+    key <TLDE> { [ grave, asciitilde ] };
+    key <BKSL> { [ backslash, bar ] };
+    key <AE01> { [ 1, exclam ] };
+    key <AE02> { [ 2, at ] };
+    key <AE03> { [ 3, numbersign ] };
+    key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] };
+    key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] };
+    key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] };
+    key <AE10> { [ 0, parenright ] };
+    key <AE11> { [ minus, underscore ] };
+    key <AE12> { [ equal, plus ] };
+    key <AD01> { [ q, Q ] };
+    key <AD02> { [ w, W ] };
+    key <AD03> { [ e, E ] };
+    key <AD04> { [ r, R ] };
+    key <AD05> { [ t, T ] };
+    key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] };
+    key <AD08> { [ i, I ] };
+    key <AD09> { [ o, O ] };
+    key <AD10> { [ p, P ] };
+    key <AD11> { [ bracketleft, braceleft ] };
+    key <AD12> { [ bracketright, braceright ] };
+    key <AC01> { [ a, A ] };
+    key <AC02> { [ s, S ] };
+    key <AC03> { [ d, D ] };
+    key <AC04> { [ f, F ] };
+    key <AC05> { [ g, G ] };
+    key <AC06> { [ h, H ] };
+    key <AC07> { [ j, J ] };
+    key <AC08> { [ k, K ] };
+    key <AC09> { [ l, L ] };
+    key <AC10> { [ semicolon, colon ] };
+    key <AC11> { [ apostrophe, quotedbl ] };
+    key <AB01> { [ z, Z ] };
+    key <AB02> { [ x, X ] };
+    key <AB03> { [ c, C ] };
+    key <AB04> { [ v, V ] };
+    key <AB05> { [ b, B ] };
+    key <AB06> { [ n, N ] };
+    key <AB07> { [ m, M ] };
+    key <AB08> { [ comma, less ] };
+    key <AB09> { [ period, greater ] };
+    key <AB10> { [ slash, question ] };
+    key <FK01> { [ F1 ] };
+    key <FK02> { [ F2 ] };
+    key <FK03> { [ F3 ] };
+    key <FK04> { [ F4 ] };
+    key <FK05> { [ F5 ] };
+    key <FK06> { [ F6 ] };
+    key <FK07> { [ F7 ] };
+    key <FK08> { [ F8 ] };
+    key <FK09> { [ F9 ] };
+    key <FK10> { [ F10 ] };
+    key <FK11> { [ F11 ] };
+    key <FK12> { [ F12 ] };
+    key <HOME> { [ Home ] };
+    key <UP> { [ Up ] };
+    key <PGUP> { [ Prior ] };
+    key <LEFT> { [ Left ] };
+    key <RGHT> { [ Right ] };
+    key <END> { [ End ] };
+    key <DOWN> { [ Down ] };
+    key <PGDN> { [ Next ] };
+    key <INS> { [ Insert ] };
+    key <DELE> { [ Delete ] };
+    modifier_map Shift { <LFSH>, <RTSH> };
+    modifier_map Lock { <CAPS> };
+    modifier_map Control { <LCTL>, <RCTL> };
+    modifier_map Mod1 { <LALT>, <RALT> };
+    modifier_map Mod4 { <LWIN>, <RWIN> };
+};
+};
+"""

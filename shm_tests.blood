@@ -1,0 +1,299 @@
+namespace bwl
+
+/// Little-endian `wl_shm` pixels.
+priv fn shm_words(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in words { out.push_u32_le(w) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pixel_at(c: PixelCanvas, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * c.width.to_u64() + x) * 4
+    (c.rgba[i], c.rgba[i + 1], c.rgba[i + 2], c.rgba[i + 3])
+}
+
+/// Whether this process still maps the memfd called `name`.
+priv fn is_mapped(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("/proc/self/maps")?.contains("memfd:$name")
+}
+
+/// Whether this process still holds a descriptor of the memfd called `name`.
+priv fn is_open(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        // Other tests open and close descriptors meanwhile, so a link may be gone.
+        let link = std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? ""
+        if link.contains("memfd:$name") { return true }
+    }
+    false
+}
+
+test "ShmFormat maps the two wl_shm formats and refuses the rest" {
+    assert ShmFormat.from_wl(0) == .Some(.Argb8888)
+    assert ShmFormat.from_wl(1) == .Some(.Xrgb8888)
+    assert ShmFormat.from_wl(0x34325258) == .None
+    assert ShmFormat.to_wl(.Argb8888) == 0
+    assert ShmFormat.to_wl(.Xrgb8888) == 1
+}
+
+test "a memfd pool blits exact XRGB and premultiplied ARGB pixels, and frees its memfd" {
+    provide { std.sys.SystemFs, bwl.ScmSys } {
+        {
+            let s = ShmStore.new()
+            defer ShmStore.close(move s)
+            let data = shm_words([0x00112233, 0x7fa0b0c0, 0xff102030, 0x80400020, 0x00000000, 0x80800000])
+            let pool = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-pixels", data.view_of(), true)?, 24)?
+            assert is_mapped("bwl-shm-pixels")?
+            assert is_open("bwl-shm-pixels")?
+
+            let xrgb = s.create_buffer(pool, 0, 2, 1, 8, 1)?
+            let opaque = PixelCanvas.new_transparent(2, 1)
+            s.blit_buffer(xrgb, mut opaque, 0, 0)?
+            assert opaque.rgba == [0x11, 0x22, 0x33, 255, 0xa0, 0xb0, 0xc0, 255]
+
+            let argb = s.create_buffer(pool, 8, 4, 1, 16, 0)?
+            let white = PixelCanvas.new_solid(4, 1, 255, 255, 255, 255)
+            s.blit_buffer(argb, mut white, 0, 0)?
+            assert pixel_at(white, 0, 0) == (0x10, 0x20, 0x30, 255)
+            // 255 * (1 - 128/255) = 127 of the white shows through.
+            assert pixel_at(white, 1, 0) == (191, 127, 159, 255)
+            assert pixel_at(white, 2, 0) == (255, 255, 255, 255)
+            assert pixel_at(white, 3, 0) == (255, 127, 127, 255)
+
+            // Over nothing, blending only undoes the premultiplication.
+            let clear = PixelCanvas.new_transparent(4, 1)
+            s.blit_buffer(argb, mut clear, 0, 0)?
+            assert pixel_at(clear, 1, 0) == (128, 0, 64, 128)
+            assert pixel_at(clear, 2, 0) == (0, 0, 0, 0)
+            assert pixel_at(clear, 3, 0) == (255, 0, 0, 128)
+
+        }
+        assert !is_mapped("bwl-shm-pixels")?
+        assert !is_open("bwl-shm-pixels")?
+    }
+}
+
+test "blending onto a translucent canvas weighs both colours, and clamps invalid premultiplied input" {
+    provide { std.sys.MemFs } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let pool = s.create_pool_bytes(shm_words([0x80800000, 0x01ffffff]))?
+        let buf = s.create_buffer(pool, 0, 2, 1, 8, 0)?
+        let canvas = PixelCanvas.new_solid(2, 1, 0, 0, 200, 128)
+        s.blit_buffer(buf, mut canvas, 0, 0)?
+        // alpha = 128 + 128 * 127/255 = 191.75; red = 128 * 255 / 191.75 = 170.2; blue = 200 * 63.75 / 191.75 = 66.49
+        assert pixel_at(canvas, 0, 0) == (170, 0, 66, 192)
+        assert pixel_at(canvas, 1, 0) == (255, 255, 255, 128)
+    }
+}
+
+test "a destroyed pool stays readable until its last buffer goes, then is unmapped and closed" {
+    provide { std.sys.SystemFs, bwl.ScmSys } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let data = shm_words([0x00010203, 0x00040506])
+        let pool = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-lifetime", data.view_of(), true)?, 8)?
+        let first = s.create_buffer(pool, 0, 1, 1, 4, 1)?
+        let second = s.create_buffer(pool, 4, 1, 1, 4, 1)?
+        s.destroy_pool(pool)?
+        assert (try s.create_buffer(pool, 0, 1, 1, 4, 1)) is .Err(.PoolNotFound)
+        assert (try s.resize_pool(pool, 16)) is .Err(.PoolNotFound)
+        assert (try s.destroy_pool(pool)) is .Err(.PoolNotFound)
+
+        s.destroy_buffer(first)?
+        assert is_mapped("bwl-shm-lifetime")?
+        let canvas = PixelCanvas.new_transparent(1, 1)
+        s.blit_buffer(second, mut canvas, 0, 0)?
+        assert pixel_at(canvas, 0, 0) == (4, 5, 6, 255)
+
+        s.destroy_buffer(second)?
+        assert !is_mapped("bwl-shm-lifetime")?
+        assert !is_open("bwl-shm-lifetime")?
+        assert s.get_buffer(second) == .None
+        assert (try s.blit_buffer(second, mut canvas, 0, 0)) is .Err(.BufferNotFound)
+        assert (try s.destroy_buffer(second)) is .Err(.BufferNotFound)
+
+    }
+}
+
+test "freeing one pool leaves the others under their own IDs" {
+    provide { std.sys.MemFs } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let first = s.create_pool_bytes(shm_words([0x00010101]))?
+        let second = s.create_pool_bytes(shm_words([0x00020202]))?
+        let third = s.create_pool_bytes(shm_words([0x00030303]))?
+        s.destroy_pool(first)?
+        let fourth = s.create_pool_bytes(shm_words([0x00040404]))?
+        assert (try s.destroy_pool(first)) is .Err(.PoolNotFound)
+        let canvas = PixelCanvas.new_transparent(3, 1)
+        let x: i32 = 0
+        for pool in [second, third, fourth] {
+            let buf = s.create_buffer(pool, 0, 1, 1, 4, 1)?
+            s.blit_buffer(buf, mut canvas, x, 0)?
+            x += 1
+        }
+        assert canvas.rgba == [2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255]
+    }
+}
+
+test "resize_pool only grows, maps the file again, and keeps the old mapping on failure" {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
+        {
+            let s = ShmStore.new()
+            defer ShmStore.close(move s)
+            let data = shm_words([0x00aabbcc])
+            // The client's own descriptor, with which it grows the file.
+            let client = memfd_from_bytes(c"bwl-shm-resize", data.view_of(), false)?
+            defer std.os.close_quiet(move client)
+            let fd = std.sys.Fs.open("/proc/self/fd/${client.borrow().raw_fd()}", .Read)?
+            let pool = s.create_pool_fd(move fd, 4)?
+            let old = s.create_buffer(pool, 0, 1, 1, 4, 1)?
+
+            assert (try s.resize_pool(pool, 3)) is .Err(.ShrinkNotAllowed)
+            assert (try s.resize_pool(pool, -1)) is .Err(.ShrinkNotAllowed)
+            s.resize_pool(pool, 4)?
+            assert (try s.resize_pool(pool, 8)) is .Err(.MapFailed { .. })
+            assert (try s.create_buffer(pool, 4, 1, 1, 4, 1)) is .Err(.OutOfBounds)
+
+            std.os.ftruncate(mut client, 8)?
+            assert client.pwrite(shm_words([0x00010203]).view_of(), 4)? == 4
+            s.resize_pool(pool, 8)?
+            let new = s.create_buffer(pool, 4, 1, 1, 4, 1)?
+            let canvas = PixelCanvas.new_transparent(2, 1)
+            s.blit_buffer(old, mut canvas, 0, 0)?
+            s.blit_buffer(new, mut canvas, 1, 0)?
+            assert canvas.rgba == [0xaa, 0xbb, 0xcc, 255, 1, 2, 3, 255]
+        }
+        assert !is_mapped("bwl-shm-resize")?
+    }
+}
+
+test "resizing a pool made from bytes keeps them and adds zeroes" {
+    provide { std.sys.MemFs } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let pool = s.create_pool_bytes(shm_words([0x00aabbcc]))?
+        assert (try s.resize_pool(pool, 3)) is .Err(.ShrinkNotAllowed)
+        s.resize_pool(pool, 8)?
+        let buf = s.create_buffer(pool, 0, 2, 1, 8, 1)?
+        let canvas = PixelCanvas.new_transparent(2, 1)
+        s.blit_buffer(buf, mut canvas, 0, 0)?
+        assert canvas.rgba == [0xaa, 0xbb, 0xcc, 255, 0, 0, 0, 255]
+    }
+}
+
+test "create_pool refuses bad sizes and short files, and closes the descriptor" {
+    provide { std.sys.SystemFs, bwl.ScmSys } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let data = shm_words([0])
+        for size in [0i32, -1, std.i32.MIN] {
+            let fd = memfd_from_bytes(c"bwl-shm-refused", data.view_of(), true)?
+            assert (try s.create_pool_fd(move fd, size)) is .Err(.InvalidSize)
+        }
+        let short = memfd_from_bytes(c"bwl-shm-refused", data.view_of(), true)?
+        assert (try s.create_pool_fd(move short, 5)) is .Err(.MapFailed { .. })
+        assert !is_mapped("bwl-shm-refused")?
+        assert !is_open("bwl-shm-refused")?
+        assert (try s.create_pool_bytes([])) is .Err(.InvalidSize)
+    }
+}
+
+test "create_buffer refuses every buffer that does not fit its pool, without overflow" {
+    provide { std.sys.MemFs } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let max = std.i32.MAX
+        // Room for exactly 2x2 pixels at stride 12: the last row needs no padding.
+        let pool = s.create_pool_bytes(Vec.filled(20, 0))?
+        let buf = s.create_buffer(pool, 0, 2, 2, 12, 0)?
+        assert s.get_buffer(buf) == .Some(ShmBuffer {
+            id: buf, pool, offset: 0, width: 2, height: 2, stride: 12, format: .Argb8888,
+            destroyed: false, busy_count: 0,
+        })
+        assert (try s.create_buffer(pool, 1, 2, 2, 12, 0)) is .Err(.OutOfBounds)
+        assert (try s.create_buffer(pool, 0, 2, 3, 12, 0)) is .Err(.OutOfBounds)
+        assert (try s.create_buffer(pool, -1, 1, 1, 4, 0)) is .Err(.OutOfBounds)
+        assert (try s.create_buffer(pool, 0, 0, 1, 4, 0)) is .Err(.InvalidDimensions)
+        assert (try s.create_buffer(pool, 0, 1, 0, 4, 0)) is .Err(.InvalidDimensions)
+        assert (try s.create_buffer(pool, 0, -1, 1, 4, 0)) is .Err(.InvalidDimensions)
+        assert (try s.create_buffer(pool, 0, 2, 1, 7, 0)) is .Err(.InvalidStride)
+        assert (try s.create_buffer(pool, 0, 1, 1, -4, 0)) is .Err(.InvalidStride)
+        assert (try s.create_buffer(pool, 0, max, 1, max, 0)) is .Err(.InvalidStride)
+        assert (try s.create_buffer(pool, max, max / 4, max, max, 0)) is .Err(.OutOfBounds)
+        assert (try s.create_buffer(pool, 0, 1, 1, 4, 7)) is .Err(.InvalidFormat { raw: 7 })
+        assert (try s.create_buffer(PoolId { raw: 99 }, 0, 1, 1, 4, 0)) is .Err(.PoolNotFound)
+
+        // A refused buffer must not hold the pool.
+        s.destroy_pool(pool)?
+        s.destroy_buffer(buf)?
+        assert s.pool_slots.is_empty()
+    }
+}
+
+test "composite_layers stacks a root, a subsurface and a translucent popup, clipped at the edges" {
+    provide { std.sys.MemFs } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        // Rows of root have a stride one pixel wider than the image; 0xdead00 must never show.
+        let root_px = shm_words([
+            0x000000ff, 0x000000ff, 0x000000ff, 0x00dead00,
+            0x000000ff, 0x000000ff, 0x000000ff, 0x00dead00,
+            0x000000ff, 0x000000ff, 0x000000ff,
+        ])
+        let root_pool = s.create_pool_bytes(move root_px)?
+        let root = s.create_buffer(root_pool, 0, 3, 3, 16, 1)?
+        let sub_pool = s.create_pool_bytes(shm_words([0x0000ff00]))?
+        let sub = s.create_buffer(sub_pool, 0, 1, 1, 4, 1)?
+        // Four different pixels, so clipping the wrong side shows.
+        let popup_pool = s.create_pool_bytes(shm_words([0x80800000, 0xff010101, 0xff020202, 0xff030303]))?
+        let popup = s.create_buffer(popup_pool, 0, 2, 2, 8, 0)?
+        let layers: [CompositeItem; 4] = [
+            CompositeItem { buffer: root, x: 0, y: 0 },
+            CompositeItem { buffer: sub, x: 2, y: 2 },
+            CompositeItem { buffer: popup, x: 2, y: 2 },
+            CompositeItem { buffer: popup, x: -1, y: -1 },
+        ]
+        let out = s.composite_layers(3, 3, layers)?
+        assert out.rgba.len() == 36
+        assert pixel_at(out, 0, 0) == (3, 3, 3, 255)
+        assert pixel_at(out, 1, 0) == (0, 0, 255, 255)
+        assert pixel_at(out, 0, 1) == (0, 0, 255, 255)
+        assert pixel_at(out, 1, 1) == (0, 0, 255, 255)
+        assert pixel_at(out, 2, 2) == (128, 127, 0, 255)
+
+        // Moved by the bounds' origin, nothing is clipped.
+        assert s.composite_window_bounds(3, 3, layers)? == (-1, -1, 5, 5)
+        let moved: Vec<CompositeItem> = []
+        for l in layers { moved.push(CompositeItem { buffer: l.buffer, x: l.x + 1, y: l.y + 1 }) }
+        let whole = s.composite_layers(5, 5, moved)?
+        assert pixel_at(whole, 0, 0) == (255, 0, 0, 128)
+        assert pixel_at(whole, 1, 1) == (3, 3, 3, 255)
+        assert pixel_at(whole, 3, 3) == (128, 127, 0, 255)
+        assert pixel_at(whole, 4, 4) == (3, 3, 3, 255)
+        assert pixel_at(whole, 4, 0) == (0, 0, 0, 0)
+    }
+}
+
+test "extreme positions and canvas sizes neither trap nor allocate without limit" {
+    provide { std.sys.MemFs } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let pool = s.create_pool_bytes(shm_words([0x00ffffff]))?
+        let buf = s.create_buffer(pool, 0, 1, 1, 4, 1)?
+        let canvas = PixelCanvas.new_solid(1, 1, 9, 8, 7, 6)
+        for at in [std.i32.MIN, -1, 1, std.i32.MAX] {
+            s.blit_buffer(buf, mut canvas, at, 0)?
+            s.blit_buffer(buf, mut canvas, 0, at)?
+        }
+        assert canvas.rgba == [9, 8, 7, 6]
+        let corners: [CompositeItem; 2] = [
+            CompositeItem { buffer: buf, x: std.i32.MIN, y: 0 },
+            CompositeItem { buffer: buf, x: std.i32.MAX, y: 0 },
+        ]
+        assert (try s.composite_window_bounds(1, 1, corners)) is .Err(.InvalidDimensions)
+        assert (try s.composite_layers(std.u32.MAX, std.u32.MAX, [])) is .Err(.InvalidDimensions)
+        let broken = PixelCanvas { width: 2, height: 2, rgba: [] }
+        assert (try s.blit_buffer(buf, mut broken, 0, 0)) is .Err(.InvalidDimensions)
+    }
+}

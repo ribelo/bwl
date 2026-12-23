@@ -1,0 +1,1070 @@
+/// Wayland surface trees as a pure state machine: double-buffered commits, sub-surface caching and
+/// stacking, and the `xdg_surface` life cycle. No I/O: the compositor owns objects, buffers and events
+/// and names them here by plain numbers.
+///
+/// Coordinates come from untrusted clients, so sums are taken in `i64` and clamped to `i32`, and trees
+/// are walked with explicit stacks: neither an extreme offset nor a deep tree can trap.
+namespace bwl
+
+/// One live surface of a [[SurfaceTable]]. Never reused.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceId {
+    pub raw: u64
+}
+
+/// A client buffer. Opaque here: the compositor chooses the number.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct BufferRef {
+    pub raw: u64
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// What a surface is for. Once assigned, a role stays until the surface is destroyed.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceRole {
+    Unassigned
+    Toplevel
+    Popup
+    Subsurface
+    Cursor
+}
+
+/// Why a [[SurfaceTable]] operation was refused. A refused operation changes nothing.
+@derive(Copy, std.Eq, std.Show)
+pub enum SurfaceError {
+    /// The ID names no live surface.
+    NotFound
+    /// The surface already has a role, or already is an `xdg_surface`.
+    RoleAlreadyAssigned
+    /// The operation does not apply to the surface's role.
+    InvalidRole
+    /// A buffer came before the first configure was sent and acknowledged.
+    UnconfiguredBuffer
+    /// The parent or sibling is missing, or cannot take that place.
+    InvalidParent
+    /// The surface would become its own ancestor.
+    CycleDetected
+    /// The serial names no configure that waits for an acknowledgement.
+    InvalidAckSerial
+    /// A size is out of range.
+    InvalidGeometry
+}
+
+/// What `wl_surface.attach` asked for since the last commit.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum BufferAttach {
+    Unchanged
+    Detach
+    Attach { buffer: BufferRef, dx: i32, dy: i32 }
+}
+
+/// An `xdg_toplevel`. Sizes of `0` mean "no limit" and "client decides".
+@derive(std.Eq, std.Hash, std.Show)
+pub struct XdgToplevelState {
+    pub title: str = ""
+    pub app_id: str = ""
+    pub parent: Option<SurfaceId> = .None
+    pub min_w: i32 = 0
+    pub min_h: i32 = 0
+    pub max_w: i32 = 0
+    pub max_h: i32 = 0
+    pub configured_w: i32
+    pub configured_h: i32
+    pub activated: bool
+    /// The last configure sent, or `0`.
+    pub pending_serial: u32 = 0
+    /// The last configure the client acknowledged, or `0`.
+    pub acked_serial: u32 = 0
+    pub initial_configure_sent: bool = false
+    pub mapped: bool = false
+}
+
+/// The rules of an `xdg_positioner`. `anchor`, `gravity` and `constraint_adjustment` are wire values.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct XdgPositionerState {
+    pub width: i32
+    pub height: i32
+    pub anchor_rect: Rect
+    pub anchor: u32 = 0
+    pub gravity: u32 = 0
+    pub constraint_adjustment: u32 = 0
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 0
+}
+
+/// An `xdg_popup`. `geometry` is relative to the parent's window geometry.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct XdgPopupState {
+    pub parent: SurfaceId
+    pub geometry: Rect
+    pub pending_serial: u32 = 0
+    pub acked_serial: u32 = 0
+    pub initial_configure_sent: bool = false
+    pub grabbed: bool = false
+    pub mapped: bool = false
+}
+
+/// A `wl_subsurface`. The pending position takes effect with the parent's next applied commit.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct SubsurfaceState {
+    pub parent: SurfaceId
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub pending_x: i32 = 0
+    pub pending_y: i32 = 0
+    pub sync: bool = true
+    /// Whether a commit waits for the parent.
+    pub has_cached_commit: bool = false
+}
+
+/// Where a parent's commit puts one child.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct SubsurfacePlacement {
+    surface: SurfaceId
+    x: i32
+    y: i32
+}
+
+/// Everything one commit carries, waiting to be applied.
+@derive(std.Eq, std.Hash, std.Show)
+priv struct SurfaceChange {
+    buffer: BufferAttach
+    damage: Vec<Rect>
+    frame_callbacks: Vec<u32>
+    window_geometry: Option<Rect>
+    below: Vec<SubsurfacePlacement>
+    above: Vec<SubsurfacePlacement>
+}
+
+/// One surface. Stacking lists run bottom to top.
+///
+/// A role whose parent was destroyed keeps `role` but loses its payload: it is inert and never shown.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct SurfaceState {
+    pub id: SurfaceId
+    pub client_id: u64
+    pub wl_surface_obj: u32
+    pub role: SurfaceRole = .Unassigned
+    pub has_xdg_surface: bool = false
+    pub pending_buffer: BufferAttach = .Unchanged
+    pub pending_damage: Vec<Rect> = []
+    pub pending_frame_callbacks: Vec<u32> = []
+    pub pending_window_geometry: Option<Rect> = .None
+    pub committed_buffer: Option<BufferRef> = .None
+    /// Grows by one with every applied commit that changed what this surface shows.
+    pub damage_seq: u64 = 0
+    /// The client's rectangles from the commit that last raised `damage_seq`.
+    pub last_damage: Vec<Rect> = []
+    pub frame_callbacks: Vec<u32> = []
+    pub window_geometry: Option<Rect> = .None
+    pub subsurfaces_below: Vec<SurfaceId> = []
+    pub subsurfaces_above: Vec<SurfaceId> = []
+    /// The stacking the next commit applies.
+    priv pending_below: Vec<SurfaceId> = []
+    priv pending_above: Vec<SurfaceId> = []
+    /// The commit of a synchronized sub-surface that waits for its parent.
+    priv cached: Option<SurfaceChange> = .None
+    pub toplevel: Option<XdgToplevelState> = .None
+    pub popup: Option<XdgPopupState> = .None
+    pub subsurface: Option<SubsurfaceState> = .None
+}
+
+/// Every live surface, in creation order.
+@derive(std.Eq, std.Hash)
+pub struct SurfaceTable {
+    /// Sorted by ID, since IDs only grow.
+    priv surfaces: Vec<SurfaceState>
+    priv next_id: u64
+    /// Buffers of destroyed surfaces that `destroy_surface` could not return.
+    priv orphaned_buffers: Vec<BufferRef>
+}
+
+/// What a commit did. `released_buffers`, `damaged` and `frame_callbacks` also cover the cached commits of
+/// sub-surfaces applied with it; the other fields describe the committed surface only.
+@derive(std.Eq, std.Show)
+pub struct CommitOutcome {
+    /// Buffers no longer in use here, each to be answered with `wl_buffer.release`.
+    pub released_buffers: Vec<BufferRef> = []
+    /// The client waits for its first configure.
+    pub needs_initial_configure: bool = false
+    /// The surface went from no content to content.
+    pub newly_mapped: bool = false
+    /// The surface went from content to none. An xdg role starts over with a new initial commit.
+    pub unmapped: bool = false
+    pub damaged: bool = false
+    pub damage_seq: u64 = 0
+    /// Callbacks this commit queued. They stay queued until `take_frame_callbacks`.
+    pub frame_callbacks: Vec<u32> = []
+}
+
+/// One buffer to draw with its top-left corner at `(x, y)`, relative to the window's root surface.
+@derive(Copy, std.Eq, std.Show)
+pub struct RenderLayer {
+    pub surface: SurfaceId
+    pub buffer: BufferRef
+    pub x: i32
+    pub y: i32
+}
+
+/// Serials wrap: one is newer than another when it is less than this far ahead.
+priv const SERIAL_HALF_RANGE: u32 = 0x8000_0000
+
+/// The configure handshake both xdg roles share.
+@derive(Copy)
+priv struct ConfigureState {
+    pending: u32
+    acked: u32
+    sent: bool
+}
+
+/// Where the popup goes, relative to the parent's window geometry: the anchor point on
+/// `anchor_rect`, moved by the offset, with the popup extending from it towards `gravity`.
+///
+/// `constraint_adjustment` is not applied: it needs the output's bounds, which are not known here.
+pub fn compute_popup_rect(p: XdgPositionerState) -> Rect {
+    let (anchor_x, anchor_y) = positioner_edges(p.anchor)
+    let (gravity_x, gravity_y) = positioner_edges(p.gravity)
+    let x = positioner_axis(p.anchor_rect.x, p.anchor_rect.width, anchor_x, p.width, gravity_x, p.offset_x)
+    let y = positioner_axis(p.anchor_rect.y, p.anchor_rect.height, anchor_y, p.height, gravity_y, p.offset_y)
+    Rect { x, y, width: p.width, height: p.height }
+}
+
+pub fn SurfaceTable.new() -> SurfaceTable {
+    SurfaceTable { surfaces: [], next_id: 1, orphaned_buffers: [] }
+}
+
+/// Number of live surfaces.
+pub fn SurfaceTable.len(t: SurfaceTable) -> u64 {
+    t.surfaces.len()
+}
+
+/// Borrows the surface `id` names.
+pub fn SurfaceTable.get_view(t: SurfaceTable, id: SurfaceId) -> Option<view SurfaceState> {
+    match surface_find(t, id) {
+        .Some(at) => t.surfaces.get_view(at)
+        .None => .None
+    }
+}
+
+/// Adds a surface without a role or content.
+pub fn SurfaceTable.create_surface(mut t: SurfaceTable, client_id: u64, wl_surface_obj: u32) -> SurfaceId {
+    let id = SurfaceId { raw: t.next_id }
+    t.next_id += 1
+    t.surfaces.push(SurfaceState { id, client_id, wl_surface_obj })
+    id
+}
+
+/// Forgets `id` and returns the buffer to release, if it held one; an unknown `id` does nothing. Its
+/// sub-surfaces and popups become inert, and toplevels it was the parent of move to its own parent.
+///
+/// A synchronized sub-surface can hold a second buffer in its cached commit:
+/// `take_orphaned_buffers` returns that one.
+pub fn SurfaceTable.destroy_surface(mut t: SurfaceTable, id: SurfaceId) -> Option<BufferRef> {
+    let .Some(at) = surface_find(t, id) else { return .None }
+    let .Some(gone) = t.surfaces.try_remove(at) else { return .None }
+    if gone.subsurface is .Some(sub) {
+        if surface_find(t, sub.parent) is .Some(parent) {
+            surface_drop_child(mut t.surfaces[parent], id, gone.committed_buffer.is_some())
+        }
+    }
+    for i in 0..t.surfaces.len() {
+        if t.surfaces[i].subsurface is .Some(sub) && sub.parent == id {
+            t.surfaces[i].subsurface = .None
+        }
+        if t.surfaces[i].popup is .Some(popup) && popup.parent == id {
+            t.surfaces[i].popup = .None
+        }
+    }
+    if gone.toplevel is .Some(toplevel) {
+        t.adopt_toplevels(id, toplevel.parent)
+    }
+    let cached: Option<BufferRef> = match gone.cached {
+        .Some(change) => surface_attached(change.buffer)
+        .None => .None
+    }
+    if gone.committed_buffer is .None {
+        return cached
+    }
+    if cached is .Some(buffer) && cached != gone.committed_buffer {
+        t.orphaned_buffers.push(buffer)
+    }
+    gone.committed_buffer
+}
+
+/// Drains the buffers that destroyed surfaces held beyond the one `destroy_surface` returned. Each is
+/// to be released too.
+pub fn SurfaceTable.take_orphaned_buffers(mut t: SurfaceTable) -> Vec<BufferRef> {
+    std.mem.replace(mut t.orphaned_buffers, [])
+}
+
+/// Sets the buffer of the next commit; `.None` removes the content. An `xdg_surface` takes a buffer only
+/// after its first configure was sent.
+pub fn SurfaceTable.attach(mut t: SurfaceTable, id: SurfaceId, buf: Option<BufferRef>, dx: i32, dy: i32) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    t.surfaces[at].pending_buffer = match buf {
+        .Some(buffer) => {
+            if t.surfaces[at].has_xdg_surface && !surface_configure_sent(t.surfaces[at]) {
+                fail .UnconfiguredBuffer
+            }
+            .Attach { buffer, dx, dy }
+        }
+        .None => .Detach
+    }
+}
+
+/// Adds a damaged rectangle to the next commit. An empty one is legal and says nothing.
+pub fn SurfaceTable.damage(mut t: SurfaceTable, id: SurfaceId, rect: Rect) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if rect.width > 0 && rect.height > 0 {
+        t.surfaces[at].pending_damage.push(rect)
+    }
+}
+
+/// Asks for a `wl_callback.done` after the next commit is shown.
+pub fn SurfaceTable.add_frame_callback(mut t: SurfaceTable, id: SurfaceId, callback_obj: u32) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    t.surfaces[at].pending_frame_callbacks.push(callback_obj)
+}
+
+/// Makes the surface an `xdg_surface`, which must not have a role or a buffer yet.
+pub fn SurfaceTable.assign_xdg_surface(mut t: SurfaceTable, id: SurfaceId) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if t.surfaces[at].role != .Unassigned || t.surfaces[at].has_xdg_surface {
+        fail .RoleAlreadyAssigned
+    }
+    if t.surfaces[at].committed_buffer.is_some() || surface_attached(t.surfaces[at].pending_buffer).is_some() {
+        fail .UnconfiguredBuffer
+    }
+    t.surfaces[at].has_xdg_surface = true
+}
+
+/// Makes an `xdg_surface` a window, to be configured with the given size and activation.
+pub fn SurfaceTable.assign_toplevel(mut t: SurfaceTable, id: SurfaceId, default_w: i32, default_h: i32, activated: bool) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    surface_check_xdg_role(t.surfaces[at])?
+    if default_w < 0 || default_h < 0 {
+        fail .InvalidGeometry
+    }
+    t.surfaces[at].role = .Toplevel
+    t.surfaces[at].toplevel = .Some(XdgToplevelState { configured_w: default_w, configured_h: default_h, activated })
+}
+
+/// Makes an `xdg_surface` a popup of `parent`, a toplevel or popup of the same client.
+pub fn SurfaceTable.assign_popup(mut t: SurfaceTable, id: SurfaceId, parent: SurfaceId, pos: XdgPositionerState) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    surface_check_xdg_role(t.surfaces[at])?
+    let above = t.check_parent(at, parent)?
+    if !(t.surfaces[above].role is .Toplevel | .Popup) {
+        fail .InvalidParent
+    }
+    if pos.width <= 0 || pos.height <= 0 || pos.anchor_rect.width <= 0 || pos.anchor_rect.height <= 0 {
+        fail .InvalidGeometry
+    }
+    t.surfaces[at].role = .Popup
+    t.surfaces[at].popup = .Some(XdgPopupState { parent, geometry: compute_popup_rect(pos) })
+}
+
+/// Makes a surface a synchronized sub-surface on top of `parent`'s other children, at `(0, 0)`.
+pub fn SurfaceTable.assign_subsurface(mut t: SurfaceTable, id: SurfaceId, parent: SurfaceId) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if t.surfaces[at].role != .Unassigned || t.surfaces[at].has_xdg_surface {
+        fail .RoleAlreadyAssigned
+    }
+    let above = t.check_parent(at, parent)?
+    t.surfaces[at].role = .Subsurface
+    t.surfaces[at].subsurface = .Some(SubsurfaceState { parent })
+    surface_add_child(mut t.surfaces[above], id)
+}
+
+/// Makes a surface a pointer image. Doing it again is allowed, as `wl_pointer.set_cursor` repeats.
+pub fn SurfaceTable.assign_cursor(mut t: SurfaceTable, id: SurfaceId) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    let free = t.surfaces[at].role == .Unassigned && !t.surfaces[at].has_xdg_surface
+    if !free && t.surfaces[at].role != .Cursor {
+        fail .RoleAlreadyAssigned
+    }
+    t.surfaces[at].role = .Cursor
+}
+
+/// Moves a sub-surface relative to its parent, with the parent's next commit.
+pub fn SurfaceTable.subsurface_set_position(mut t: SurfaceTable, id: SurfaceId, x: i32, y: i32) fails { SurfaceError } {
+    let at = t.subsurface_index(id)?
+    if t.surfaces[at].subsurface is .Some(sub) {
+        t.surfaces[at].subsurface = .Some(SubsurfaceState { pending_x: x, pending_y: y, ..sub })
+    }
+}
+
+/// Switches between synchronized and desynchronized commits. Leaving synchronized mode applies the
+/// commits that waited, and the outcome describes them.
+pub fn SurfaceTable.subsurface_set_sync(mut t: SurfaceTable, id: SurfaceId, sync: bool) -> CommitOutcome fails { SurfaceError } {
+    let at = t.subsurface_index(id)?
+    if t.surfaces[at].subsurface is .Some(sub) {
+        t.surfaces[at].subsurface = .Some(SubsurfaceState { sync, ..sub })
+        if !surface_is_synchronized(t, id) {
+            let change = surface_take_cached(mut t.surfaces[at])
+            return t.apply_tree(at, move change)
+        }
+    }
+    CommitOutcome { damage_seq: t.surfaces[at].damage_seq }
+}
+
+/// Puts a sub-surface right above `sibling`, which may be the parent, with the parent's next commit.
+pub fn SurfaceTable.subsurface_place_above(mut t: SurfaceTable, id: SurfaceId, sibling: SurfaceId) fails { SurfaceError } {
+    t.place(id, sibling, true)?
+}
+
+/// Puts a sub-surface right below `sibling`, which may be the parent, with the parent's next commit.
+pub fn SurfaceTable.subsurface_place_below(mut t: SurfaceTable, id: SurfaceId, sibling: SurfaceId) fails { SurfaceError } {
+    t.place(id, sibling, false)?
+}
+
+pub fn SurfaceTable.toplevel_set_title(mut t: SurfaceTable, id: SurfaceId, title: str) fails { SurfaceError } {
+    let at = t.toplevel_index(id)?
+    t.edit_toplevel(at) { mut toplevel => toplevel.title = title.clone() }
+}
+
+pub fn SurfaceTable.toplevel_set_app_id(mut t: SurfaceTable, id: SurfaceId, app_id: str) fails { SurfaceError } {
+    let at = t.toplevel_index(id)?
+    t.edit_toplevel(at) { mut toplevel => toplevel.app_id = app_id.clone() }
+}
+
+/// Sets the toplevel this one belongs to, or `.None`.
+pub fn SurfaceTable.toplevel_set_parent(mut t: SurfaceTable, id: SurfaceId, parent: Option<SurfaceId>) fails { SurfaceError } {
+    let at = t.toplevel_index(id)?
+    let above = parent
+    while above is .Some(next) {
+        if next == id {
+            if parent == .Some(id) {
+                fail .InvalidParent
+            }
+            fail .CycleDetected
+        }
+        let next_at = match surface_find(t, next) {
+            .Some(found) => found
+            .None => fail .InvalidParent
+        }
+        above = match t.surfaces[next_at].toplevel {
+            .Some(toplevel) => toplevel.parent
+            .None => fail .InvalidParent
+        }
+    }
+    t.edit_toplevel(at) { mut toplevel => toplevel.parent = parent }
+}
+
+/// Sets the smallest size the window works at; `0` means no limit. The next commit refuses a minimum
+/// above the maximum.
+pub fn SurfaceTable.toplevel_set_min_size(mut t: SurfaceTable, id: SurfaceId, width: i32, height: i32) fails { SurfaceError } {
+    let at = t.toplevel_index(id)?
+    if width < 0 || height < 0 {
+        fail .InvalidGeometry
+    }
+    t.edit_toplevel(at) { mut toplevel =>
+        toplevel.min_w = width
+        toplevel.min_h = height
+    }
+}
+
+/// Sets the largest size the window works at; `0` means no limit.
+pub fn SurfaceTable.toplevel_set_max_size(mut t: SurfaceTable, id: SurfaceId, width: i32, height: i32) fails { SurfaceError } {
+    let at = t.toplevel_index(id)?
+    if width < 0 || height < 0 {
+        fail .InvalidGeometry
+    }
+    t.edit_toplevel(at) { mut toplevel =>
+        toplevel.max_w = width
+        toplevel.max_h = height
+    }
+}
+
+/// Sets the part of the surface that counts as the window, without shadows, for the next commit.
+pub fn SurfaceTable.xdg_set_window_geometry(mut t: SurfaceTable, id: SurfaceId, rect: Rect) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if surface_configure_state(t.surfaces[at]) is .None {
+        fail .InvalidRole
+    }
+    if rect.width <= 0 || rect.height <= 0 {
+        fail .InvalidGeometry
+    }
+    t.surfaces[at].pending_window_geometry = .Some(rect)
+}
+
+/// Records that a configure went out with `serial`, which is not `0` and follows the one before it.
+pub fn SurfaceTable.xdg_mark_configure_sent(mut t: SurfaceTable, id: SurfaceId, serial: u32) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    let .Some(state) = surface_configure_state(t.surfaces[at]) else { fail .InvalidRole }
+    let step = serial.wrapping_sub(state.pending)
+    if serial == 0 || (state.sent && (step == 0 || step >= SERIAL_HALF_RANGE)) {
+        fail .InvalidAckSerial
+    }
+    surface_set_configure_state(mut t.surfaces[at], ConfigureState { pending: serial, sent: true, ..state })
+}
+
+/// Records the client's answer to the configure `serial`. An older configure may be acknowledged while
+/// newer ones are on their way, but none twice.
+pub fn SurfaceTable.xdg_ack_configure(mut t: SurfaceTable, id: SurfaceId, serial: u32) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    let .Some(state) = surface_configure_state(t.surfaces[at]) else { fail .InvalidRole }
+    let behind = state.pending.wrapping_sub(serial)
+    let window = if state.acked == 0 { SERIAL_HALF_RANGE } else { state.pending.wrapping_sub(state.acked) }
+    if !state.sent || serial == 0 || behind >= window {
+        fail .InvalidAckSerial
+    }
+    surface_set_configure_state(mut t.surfaces[at], ConfigureState { acked: serial, ..state })
+}
+
+/// Makes the pending state current.
+///
+/// A sub-surface that is synchronized, or below a synchronized one, keeps the commit until its parent
+/// commits. Any other surface applies it now, together with what its sub-surfaces kept.
+pub fn SurfaceTable.commit(mut t: SurfaceTable, id: SurfaceId) -> CommitOutcome fails { SurfaceError } {
+    let at = t.index_of(id)?
+    surface_check_commit(t.surfaces[at])?
+    let released: Vec<BufferRef> = []
+    let change = t.take_pending(at)
+    if surface_take_cached(mut t.surfaces[at]) is .Some(earlier) {
+        change = surface_merge(move earlier, move change, t.surfaces[at].committed_buffer, mut released)
+    }
+    if surface_is_synchronized(t, id) {
+        surface_put_cached(mut t.surfaces[at], move change)
+        return CommitOutcome { released_buffers: move released, damage_seq: t.surfaces[at].damage_seq }
+    }
+    let needs_initial_configure = match surface_configure_state(t.surfaces[at]) {
+        .Some(state) => !state.sent
+        .None => false
+    }
+    let out = t.apply_tree(at, .Some(move change))
+    out.needs_initial_configure = needs_initial_configure
+    out.released_buffers.append_move(move released)
+    out
+}
+
+/// Drains the callbacks to answer with `wl_callback.done`. An unknown `id` has none.
+pub fn SurfaceTable.take_frame_callbacks(mut t: SurfaceTable, id: SurfaceId) -> Vec<u32> {
+    match surface_find(t, id) {
+        .Some(at) => std.mem.replace(mut t.surfaces[at].frame_callbacks, [])
+        .None => []
+    }
+}
+
+/// What to draw for the window `root`, bottom to top: its tree of sub-surfaces, then its mapped popups,
+/// each with its own. A surface without content hides everything that hangs on it. `root`'s top-left
+/// corner is `(0, 0)`, so its shadows are included.
+pub fn SurfaceTable.collect_window_layers(t: SurfaceTable, root: SurfaceId) -> Vec<RenderLayer> {
+    let layers: Vec<RenderLayer> = []
+    let todo: Vec<LayerStep> = [.Visit { surface: root, x: 0, y: 0 }]
+    while todo.try_pop() is .Some(step) {
+        match step {
+            .Draw(layer) => layers.push(layer)
+            .Visit { surface, x, y } => t.push_layer_steps(surface, x, y, mut todo)
+        }
+    }
+    layers
+}
+
+/// Work left for `collect_window_layers`.
+@derive(Copy)
+priv enum LayerStep {
+    Visit { surface: SurfaceId, x: i64, y: i64 }
+    Draw { layer: RenderLayer }
+}
+
+/// Pushes what `id` at `(x, y)` contributes, topmost first, so that it pops bottom to top.
+priv fn SurfaceTable.push_layer_steps(t: SurfaceTable, id: SurfaceId, x: i64, y: i64, mut todo: Vec<LayerStep>) {
+    let .Some(at) = surface_find(t, id) else { return }
+    let .Some(buffer) = t.surfaces[at].committed_buffer else { return }
+    if t.surfaces[at].has_xdg_surface {
+        let (window_x, window_y) = surface_window_origin(t.surfaces[at])
+        for back in 0..t.surfaces.len() {
+            let i = t.surfaces.len() - 1 - back
+            if t.surfaces[i].popup is .Some(popup) && popup.parent == id {
+                let (inner_x, inner_y) = surface_window_origin(t.surfaces[i])
+                todo.push(.Visit {
+                    surface: t.surfaces[i].id,
+                    x: x + window_x + popup.geometry.x.to_i64() - inner_x,
+                    y: y + window_y + popup.geometry.y.to_i64() - inner_y,
+                })
+            }
+        }
+    }
+    t.push_child_steps(t.surfaces[at].subsurfaces_above, x, y, mut todo)
+    todo.push(.Draw(RenderLayer { surface: id, buffer, x: surface_clamp_i32(x), y: surface_clamp_i32(y) }))
+    t.push_child_steps(t.surfaces[at].subsurfaces_below, x, y, mut todo)
+}
+
+priv fn SurfaceTable.push_child_steps(t: SurfaceTable, children: Vec<SurfaceId>, x: i64, y: i64, mut todo: Vec<LayerStep>) {
+    for back in 0..children.len() {
+        let child = children[children.len() - 1 - back]
+        if surface_find(t, child) is .Some(at) {
+            if t.surfaces[at].subsurface is .Some(sub) {
+                todo.push(.Visit { surface: child, x: x + sub.x.to_i64(), y: y + sub.y.to_i64() })
+            }
+        }
+    }
+}
+
+priv fn surface_find(t: SurfaceTable, id: SurfaceId) -> Option<u64> {
+    let low: u64 = 0
+    let high = t.surfaces.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if t.surfaces[mid].id.raw < id.raw {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < t.surfaces.len() && t.surfaces[low].id == id { .Some(low) } else { .None }
+}
+
+priv fn SurfaceTable.index_of(t: SurfaceTable, id: SurfaceId) -> u64 fails { SurfaceError } {
+    match surface_find(t, id) {
+        .Some(at) => at
+        .None => fail .NotFound
+    }
+}
+
+priv fn SurfaceTable.toplevel_index(t: SurfaceTable, id: SurfaceId) -> u64 fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if t.surfaces[at].role != .Toplevel {
+        fail .InvalidRole
+    }
+    at
+}
+
+priv fn SurfaceTable.subsurface_index(t: SurfaceTable, id: SurfaceId) -> u64 fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if t.surfaces[at].role != .Subsurface {
+        fail .InvalidRole
+    }
+    at
+}
+
+/// The index of `parent`, once it can be the parent of the surface at `at`.
+priv fn SurfaceTable.check_parent(t: SurfaceTable, at: u64, parent: SurfaceId) -> u64 fails { SurfaceError } {
+    let id = t.surfaces[at].id
+    let .Some(above) = surface_find(t, parent) else { fail .InvalidParent }
+    if parent == id || t.surfaces[above].client_id != t.surfaces[at].client_id {
+        fail .InvalidParent
+    }
+    let next = surface_tree_parent(t.surfaces[above])
+    while next is .Some(ancestor) {
+        if ancestor == id {
+            fail .CycleDetected
+        }
+        next = match surface_find(t, ancestor) {
+            .Some(found) => surface_tree_parent(t.surfaces[found])
+            .None => .None
+        }
+    }
+    above
+}
+
+/// Whether commits of `id` wait for a parent.
+priv fn surface_is_synchronized(t: SurfaceTable, id: SurfaceId) -> bool {
+    let next: Option<SurfaceId> = .Some(id)
+    while next is .Some(current) {
+        let .Some(at) = surface_find(t, current) else { return false }
+        next = match t.surfaces[at].subsurface {
+            .Some(sub) => {
+                if sub.sync {
+                    return true
+                }
+                .Some(sub.parent)
+            }
+            .None => .None
+        }
+    }
+    false
+}
+
+priv fn SurfaceTable.edit_toplevel(mut t: SurfaceTable, at: u64, edit: (mut XdgToplevelState) -> ()) {
+    if std.mem.replace(mut t.surfaces[at].toplevel, .None) is .Some(found) {
+        let toplevel = found
+        edit(mut toplevel)
+        t.surfaces[at].toplevel = .Some(move toplevel)
+    }
+}
+
+/// Gives the toplevels whose parent is `id` the parent `heir`.
+priv fn SurfaceTable.adopt_toplevels(mut t: SurfaceTable, id: SurfaceId, heir: Option<SurfaceId>) {
+    for i in 0..t.surfaces.len() {
+        t.edit_toplevel(i) { mut toplevel =>
+            if toplevel.parent == .Some(id) {
+                toplevel.parent = heir
+            }
+        }
+    }
+}
+
+priv fn SurfaceTable.place(mut t: SurfaceTable, id: SurfaceId, sibling: SurfaceId, above: bool) fails { SurfaceError } {
+    let at = t.subsurface_index(id)?
+    let .Some(sub) = t.surfaces[at].subsurface else { return }
+    let parent = t.index_of(sub.parent)?
+    if sibling == id {
+        fail .InvalidParent
+    }
+    let is_sibling = t.surfaces[parent].pending_below.contains(sibling) || t.surfaces[parent].pending_above.contains(sibling)
+    if sibling != sub.parent && !is_sibling {
+        fail .InvalidParent
+    }
+    surface_restack(mut t.surfaces[parent], id, sibling, above)
+}
+
+/// Moves the pending state of the surface at `at` out, with the places of its children.
+priv fn SurfaceTable.take_pending(mut t: SurfaceTable, at: u64) -> SurfaceChange {
+    let below = t.placements(t.surfaces[at].pending_below)
+    let above = t.placements(t.surfaces[at].pending_above)
+    SurfaceChange {
+        buffer: std.mem.replace(mut t.surfaces[at].pending_buffer, .Unchanged),
+        damage: std.mem.replace(mut t.surfaces[at].pending_damage, []),
+        frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
+        window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
+        below: move below,
+        above: move above,
+    }
+}
+
+priv fn SurfaceTable.placements(t: SurfaceTable, children: Vec<SurfaceId>) -> Vec<SubsurfacePlacement> {
+    let out = Vec.with_capacity<SubsurfacePlacement>(children.len())
+    for surface in children {
+        if surface_find(t, surface) is .Some(at) {
+            if t.surfaces[at].subsurface is .Some(sub) {
+                out.push(SubsurfacePlacement { surface, x: sub.pending_x, y: sub.pending_y })
+            }
+        }
+    }
+    out
+}
+
+/// Applies `change` to the surface at `at`, then every commit cached below it.
+priv fn SurfaceTable.apply_tree(mut t: SurfaceTable, at: u64, move change: Option<SurfaceChange>) -> CommitOutcome {
+    let out = CommitOutcome {}
+    let had_content = t.surfaces[at].committed_buffer.is_some()
+    let todo: Vec<SurfaceId> = []
+    if change is .Some(own) {
+        t.apply(at, move own, mut out)
+    }
+    let has_content = t.surfaces[at].committed_buffer.is_some()
+    let shown = t.surfaces[at].role != .Unassigned
+    out.newly_mapped = shown && has_content && !had_content
+    out.unmapped = shown && had_content && !has_content
+    out.damage_seq = t.surfaces[at].damage_seq
+    surface_push_children(t.surfaces[at], mut todo)
+    while todo.try_pop() is .Some(child) {
+        if surface_find(t, child) is .Some(child_at) {
+            if surface_take_cached(mut t.surfaces[child_at]) is .Some(waiting) {
+                t.apply(child_at, move waiting, mut out)
+            }
+            surface_push_children(t.surfaces[child_at], mut todo)
+        }
+    }
+    out
+}
+
+/// Applies one change to one surface.
+priv fn SurfaceTable.apply(mut t: SurfaceTable, at: u64, move change: SurfaceChange, mut out: CommitOutcome) {
+    let restacked = t.apply_placements(change.below)
+    restacked = t.apply_placements(change.above) || restacked
+    let had_content = t.surfaces[at].committed_buffer.is_some()
+    surface_apply(mut t.surfaces[at], move change, restacked, mut out)
+    if had_content && t.surfaces[at].committed_buffer is .None {
+        let id = t.surfaces[at].id
+        let heir: Option<SurfaceId> = match t.surfaces[at].toplevel {
+            .Some(toplevel) => toplevel.parent
+            .None => .None
+        }
+        t.adopt_toplevels(id, heir)
+        surface_reset_xdg(mut t.surfaces[at])
+    }
+}
+
+/// Moves children to their places and says whether any moved.
+priv fn SurfaceTable.apply_placements(mut t: SurfaceTable, placements: Vec<SubsurfacePlacement>) -> bool {
+    let moved = false
+    for place in placements {
+        if surface_find(t, place.surface) is .Some(at) {
+            if t.surfaces[at].subsurface is .Some(sub) && (sub.x != place.x || sub.y != place.y) {
+                t.surfaces[at].subsurface = .Some(SubsurfaceState { x: place.x, y: place.y, ..sub })
+                moved = true
+            }
+        }
+    }
+    moved
+}
+
+priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bool, mut out: CommitOutcome) {
+    let below = [place.surface for place in change.below]
+    let above = [place.surface for place in change.above]
+    let restacked = moved || below != s.subsurfaces_below || above != s.subsurfaces_above
+    s.subsurfaces_below = move below
+    s.subsurfaces_above = move above
+
+    let buffer: Option<BufferRef> = match change.buffer {
+        .Unchanged => s.committed_buffer
+        .Detach => .None
+        .Attach { buffer, .. } => .Some(buffer)
+    }
+    let swapped = buffer != s.committed_buffer
+    if swapped && s.committed_buffer is .Some(old) {
+        out.released_buffers.push(old)
+    }
+    s.committed_buffer = buffer
+
+    if swapped || (buffer.is_some() && (restacked || !change.damage.is_empty())) {
+        s.damage_seq += 1
+        s.last_damage = change.damage.clone()
+        out.damaged = true
+    }
+    if change.window_geometry.is_some() {
+        s.window_geometry = change.window_geometry
+    }
+    surface_set_mapped(mut s, buffer.is_some())
+    out.frame_callbacks.append_copy(change.frame_callbacks)
+    s.frame_callbacks.append_copy(change.frame_callbacks)
+}
+
+/// Combines two commits of a synchronized sub-surface. A buffer only the first one held goes to
+/// `released`.
+priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, committed: Option<BufferRef>, mut released: Vec<BufferRef>) -> SurfaceChange {
+    let merged = first
+    if second.buffer != .Unchanged {
+        let dropped = surface_attached(merged.buffer)
+        if dropped is .Some(buffer) && dropped != committed && dropped != surface_attached(second.buffer) {
+            released.push(buffer)
+        }
+        merged.buffer = second.buffer
+    }
+    if second.window_geometry.is_some() {
+        merged.window_geometry = second.window_geometry
+    }
+    merged.damage.append_copy(second.damage)
+    merged.frame_callbacks.append_copy(second.frame_callbacks)
+    merged.below = second.below
+    merged.above = second.above
+    merged
+}
+
+priv fn surface_attached(attach: BufferAttach) -> Option<BufferRef> {
+    match attach {
+        .Attach { buffer, .. } => .Some(buffer)
+        .Unchanged | .Detach => .None
+    }
+}
+
+priv fn surface_check_xdg_role(s: SurfaceState) fails { SurfaceError } {
+    if s.role != .Unassigned {
+        fail .RoleAlreadyAssigned
+    }
+    if !s.has_xdg_surface {
+        fail .InvalidRole
+    }
+}
+
+priv fn surface_check_commit(s: SurfaceState) fails { SurfaceError } {
+    if !s.has_xdg_surface {
+        return
+    }
+    if s.role == .Unassigned {
+        fail .InvalidRole
+    }
+    if surface_attached(s.pending_buffer).is_some() {
+        let acked = match surface_configure_state(s) {
+            .Some(state) => state.acked != 0
+            .None => false
+        }
+        if !acked {
+            fail .UnconfiguredBuffer
+        }
+    }
+    if s.toplevel is .Some(top) {
+        if (top.max_w > 0 && top.min_w > top.max_w) || (top.max_h > 0 && top.min_h > top.max_h) {
+            fail .InvalidGeometry
+        }
+    }
+}
+
+priv fn surface_tree_parent(s: SurfaceState) -> Option<SurfaceId> {
+    if s.subsurface is .Some(sub) {
+        return .Some(sub.parent)
+    }
+    match s.popup {
+        .Some(popup) => .Some(popup.parent)
+        .None => .None
+    }
+}
+
+/// The corner of the window geometry in surface coordinates.
+priv fn surface_window_origin(s: SurfaceState) -> (i64, i64) {
+    match s.window_geometry {
+        .Some(rect) => (rect.x.to_i64(), rect.y.to_i64())
+        .None => (0, 0)
+    }
+}
+
+priv fn surface_push_children(s: SurfaceState, mut todo: Vec<SurfaceId>) {
+    todo.append_copy(s.subsurfaces_below)
+    todo.append_copy(s.subsurfaces_above)
+}
+
+/// Adds a new topmost child to every stacking the surface holds, so that they always agree on who
+/// the children are.
+priv fn surface_add_child(mut s: SurfaceState, id: SurfaceId) {
+    s.subsurfaces_above.push(id)
+    s.pending_above.push(id)
+    if surface_take_cached(mut s) is .Some(change) {
+        let cached = change
+        cached.above.push(SubsurfacePlacement { surface: id, x: 0, y: 0 })
+        surface_put_cached(mut s, move cached)
+    }
+}
+
+/// Removes a child from every stacking the surface holds.
+priv fn surface_drop_child(mut s: SurfaceState, id: SurfaceId, was_shown: bool) {
+    s.subsurfaces_below.retain { child => child != id }
+    s.subsurfaces_above.retain { child => child != id }
+    s.pending_below.retain { child => child != id }
+    s.pending_above.retain { child => child != id }
+    if surface_take_cached(mut s) is .Some(change) {
+        let cached = change
+        cached.below.retain { place => place.surface != id }
+        cached.above.retain { place => place.surface != id }
+        surface_put_cached(mut s, move cached)
+    }
+    if was_shown {
+        s.damage_seq += 1
+        s.last_damage.clear()
+    }
+}
+
+/// Moves `id` next to `sibling`, a sibling or the surface itself, in the pending stacking.
+priv fn surface_restack(mut s: SurfaceState, id: SurfaceId, sibling: SurfaceId, above: bool) {
+    s.pending_below.retain { child => child != id }
+    s.pending_above.retain { child => child != id }
+    if sibling == s.id {
+        if above {
+            s.pending_above.insert(0, id) ?? ()
+        } else {
+            s.pending_below.push(id)
+        }
+    } else {
+        surface_insert_beside(mut s.pending_below, id, sibling, above)
+        surface_insert_beside(mut s.pending_above, id, sibling, above)
+    }
+}
+
+/// Inserts `id` next to `sibling`, if `sibling` is in this stack.
+priv fn surface_insert_beside(mut stack: Vec<SurfaceId>, id: SurfaceId, sibling: SurfaceId, above: bool) {
+    if stack.find_index({ child => child == sibling }) is .Some(at) {
+        stack.insert(if above { at + 1 } else { at }, id) ?? ()
+    }
+}
+
+priv fn surface_take_cached(mut s: SurfaceState) -> Option<SurfaceChange> {
+    if s.subsurface is .Some(sub) {
+        s.subsurface = .Some(SubsurfaceState { has_cached_commit: false, ..sub })
+    }
+    std.mem.replace(mut s.cached, .None)
+}
+
+priv fn surface_put_cached(mut s: SurfaceState, move change: SurfaceChange) {
+    if s.subsurface is .Some(sub) {
+        s.subsurface = .Some(SubsurfaceState { has_cached_commit: true, ..sub })
+    }
+    s.cached = .Some(move change)
+}
+
+/// The handshake of a live xdg role.
+priv fn surface_configure_state(s: SurfaceState) -> Option<ConfigureState> {
+    if s.toplevel is .Some(top) {
+        return .Some(ConfigureState { pending: top.pending_serial, acked: top.acked_serial, sent: top.initial_configure_sent })
+    }
+    match s.popup {
+        .Some(popup) => .Some(ConfigureState { pending: popup.pending_serial, acked: popup.acked_serial, sent: popup.initial_configure_sent })
+        .None => .None
+    }
+}
+
+priv fn surface_set_configure_state(mut s: SurfaceState, state: ConfigureState) {
+    if std.mem.replace(mut s.toplevel, .None) is .Some(top) {
+        s.toplevel = .Some(XdgToplevelState {
+            pending_serial: state.pending, acked_serial: state.acked, initial_configure_sent: state.sent, ..top
+        })
+    }
+    if s.popup is .Some(popup) {
+        s.popup = .Some(XdgPopupState {
+            pending_serial: state.pending, acked_serial: state.acked, initial_configure_sent: state.sent, ..popup
+        })
+    }
+}
+
+priv fn surface_configure_sent(s: SurfaceState) -> bool {
+    match surface_configure_state(s) {
+        .Some(state) => state.sent
+        .None => false
+    }
+}
+
+priv fn surface_set_mapped(mut s: SurfaceState, mapped: bool) {
+    if std.mem.replace(mut s.toplevel, .None) is .Some(top) {
+        s.toplevel = .Some(XdgToplevelState { mapped, ..top })
+    }
+    if s.popup is .Some(popup) {
+        s.popup = .Some(XdgPopupState { mapped, ..popup })
+    }
+}
+
+/// Puts an unmapped xdg role back to where it was when assigned; what the compositor chose stays.
+priv fn surface_reset_xdg(mut s: SurfaceState) {
+    if s.has_xdg_surface {
+        s.window_geometry = .None
+    }
+    if s.toplevel is .Some(top) {
+        let (configured_w, configured_h, activated) = (top.configured_w, top.configured_h, top.activated)
+        s.toplevel = .Some(XdgToplevelState { configured_w, configured_h, activated })
+    }
+    if s.popup is .Some(popup) {
+        s.popup = .Some(XdgPopupState { parent: popup.parent, geometry: popup.geometry })
+    }
+}
+
+/// Which side a positioner's anchor or gravity names on each axis: `-1` left or top, `1` right or
+/// bottom, `0` the middle.
+priv fn positioner_edges(edge: u32) -> (i32, i32) {
+    match edge {
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_TOP => (0, -1)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_BOTTOM => (0, 1)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_LEFT => (-1, 0)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_RIGHT => (1, 0)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_TOP_LEFT => (-1, -1)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_BOTTOM_LEFT => (-1, 1)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_TOP_RIGHT => (1, -1)
+        bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT => (1, 1)
+        _ => (0, 0)
+    }
+}
+
+priv fn positioner_axis(start: i32, length: i32, anchor: i32, size: i32, gravity: i32, offset: i32) -> i32 {
+    let point = start.to_i64() + offset.to_i64()
+    if anchor > 0 {
+        point += length.to_i64()
+    } else if anchor == 0 {
+        point += length.to_i64() / 2
+    }
+    if gravity < 0 {
+        point -= size.to_i64()
+    } else if gravity == 0 {
+        point -= size.to_i64() / 2
+    }
+    surface_clamp_i32(point)
+}
+
+priv fn surface_clamp_i32(v: i64) -> i32 {
+    std.num.clamp(v, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}

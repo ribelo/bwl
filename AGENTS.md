@@ -24,4 +24,5 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 - Expose clean Blood `service` boundaries so protocol codecs, object registries, and compositor state machines run deterministically under `std.sys.Poll.Test`, property tests, and `pkg/verify` model checking without a GPU or display.
 - Use `std.SecureMap` for client-controlled IDs/keys to avoid HashDoS.
 - Keep `pub` on exported items/fields and `priv` on internal helpers/fields; zero `unsafe` in `.blood` outside local FFI wrappers.
+- Contract-first development: Vlad or `openai/gpt-6.3-astra` (`high` effort) authors all public contracts (structs, enums, `service`/effect boundaries) before delegating implementation and glue to auto-routed Subagents.
 - No backward-compatibility shims or legacy wrappers; delete dead code directly.

@@ -1,0 +1,523 @@
+/// Tests for the seat: focus under both policies, text input, clipboard, cleanup and the keymap.
+namespace bwl
+
+priv const KEY_A: u32 = 30
+priv const KEY_B: u32 = 48
+priv const BTN_LEFT: u32 = 272
+priv const NO_MODS: ModifierState = ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
+
+/// Clients 1 and 2, each with keyboard 10, pointer 11, text input 12 and data device 13.
+priv fn two_clients(policy: FocusPolicy) -> SeatState {
+    let s = SeatState.new(policy)
+    let out: Vec<SeatAction> = []
+    for client in [1u64, 2u64] {
+        s.register_keyboard(client, 10, mut out)
+        s.register_pointer(client, 11, mut out)
+        s.register_text_input(client, 12, mut out)
+        s.register_data_device(client, 13, mut out)
+    }
+    s
+}
+
+priv fn at(n: i32) -> Fixed { Fixed.from_int(n) }
+
+test "single active: focusing another client leaves the first, then offers, then enters" {
+    let s = two_clients(.SingleActive)
+    let out: Vec<SeatAction> = []
+    s.send_key(1, 100, 20, 5, KEY_A, true, mut out)
+    out.clear()
+    s.focus_keyboard(2, 200, 21, mut out)
+    let want: Vec<SeatAction> = [
+        .KeyboardLeave { client_id: 1, keyboard_obj: 10, serial: 4, surface_obj: 20 },
+        .TextInputLeave { client_id: 1, text_input_obj: 12, surface_obj: 20 },
+        .ClipboardOffer { client_id: 2, data_device_obj: 13, mime_types: [] },
+        // The key is still down: it is the seat's, not the first client's.
+        .KeyboardEnter { client_id: 2, keyboard_obj: 10, serial: 5, surface_obj: 21, keys: [KEY_A] },
+        .KeyboardModifiers { client_id: 2, keyboard_obj: 10, serial: 6, mods: NO_MODS },
+        .TextInputEnter { client_id: 2, text_input_obj: 12, surface_obj: 21 },
+    ]
+    assert out == want
+    out.clear()
+    s.focus_keyboard(2, 200, 21, mut out)
+    assert out.is_empty()
+}
+
+test "per client: two clients keep independent keyboard focus, keys and modifiers" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.send_key(1, 100, 20, 5, KEY_A, true, mut out)
+    out.clear()
+    s.send_key(2, 200, 21, 6, KEY_B, true, mut out)
+    let entered: Vec<SeatAction> = [
+        .KeyboardEnter { client_id: 2, keyboard_obj: 10, serial: 4, surface_obj: 21, keys: [] },
+        .KeyboardModifiers { client_id: 2, keyboard_obj: 10, serial: 5, mods: NO_MODS },
+        .TextInputEnter { client_id: 2, text_input_obj: 12, surface_obj: 21 },
+        .KeyboardKey { client_id: 2, keyboard_obj: 10, serial: 6, time_ms: 6, key: KEY_B, state: 1 },
+    ]
+    assert out == entered
+    out.clear()
+    // Client 1 never lost its focus, so its release needs no new enter.
+    let shift = ModifierState { depressed: 1, ..NO_MODS }
+    s.send_modifiers(1, shift, mut out)
+    s.send_key(1, 100, 20, 7, KEY_A, false, mut out)
+    let released: Vec<SeatAction> = [
+        .KeyboardModifiers { client_id: 1, keyboard_obj: 10, serial: 7, mods: shift },
+        .KeyboardKey { client_id: 1, keyboard_obj: 10, serial: 8, time_ms: 7, key: KEY_A, state: 0 },
+    ]
+    assert out == released
+    out.clear()
+    // Another surface of client 2: only its old surface is left, and its own state comes along.
+    s.focus_keyboard(2, 201, 22, mut out)
+    let moved: Vec<SeatAction> = [
+        .KeyboardLeave { client_id: 2, keyboard_obj: 10, serial: 9, surface_obj: 21 },
+        .TextInputLeave { client_id: 2, text_input_obj: 12, surface_obj: 21 },
+        .KeyboardEnter { client_id: 2, keyboard_obj: 10, serial: 10, surface_obj: 22, keys: [KEY_B] },
+        .KeyboardModifiers { client_id: 2, keyboard_obj: 10, serial: 11, mods: NO_MODS },
+        .TextInputEnter { client_id: 2, text_input_obj: 12, surface_obj: 22 },
+    ]
+    assert out == moved
+}
+
+test "a repeated press and an unmatched release send nothing" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.send_key(1, 100, 20, 1, KEY_A, true, mut out)
+    out.clear()
+    s.send_key(1, 100, 20, 2, KEY_A, true, mut out)
+    s.send_key(1, 100, 20, 3, KEY_B, false, mut out)
+    assert out.is_empty()
+}
+
+test "modifiers reach the seat's focus under single active, whoever is named" {
+    let s = two_clients(.SingleActive)
+    let out: Vec<SeatAction> = []
+    let ctrl = ModifierState { depressed: 4, ..NO_MODS }
+    s.send_modifiers(1, ctrl, mut out)
+    assert out.is_empty()
+    s.focus_keyboard(2, 200, 21, mut out)
+    assert out.contains(.KeyboardModifiers { client_id: 2, keyboard_obj: 10, serial: 2, mods: ctrl })
+    out.clear()
+    s.send_modifiers(1, NO_MODS, mut out)
+    let want: Vec<SeatAction> = [.KeyboardModifiers { client_id: 2, keyboard_obj: 10, serial: 3, mods: NO_MODS }]
+    assert out == want
+}
+
+test "per client: clicks in two clients do not leave either" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.send_pointer_move(1, 100, 20, 1, at(3), at(4), mut out)
+    s.send_pointer_button(2, 200, 21, 2, BTN_LEFT, true, at(5), at(6), mut out)
+    s.send_pointer_button(1, 100, 20, 3, BTN_LEFT, true, at(3), at(4), mut out)
+    // The button is at another place than the last motion, so the pointer goes there first.
+    s.send_pointer_button(2, 200, 21, 4, BTN_LEFT, false, at(7), at(6), mut out)
+    let want: Vec<SeatAction> = [
+        .PointerEnter { client_id: 1, pointer_obj: 11, serial: 1, surface_obj: 20, sx: at(3), sy: at(4) },
+        .PointerFrame { client_id: 1, pointer_obj: 11 },
+        .PointerMotion { client_id: 1, pointer_obj: 11, time_ms: 1, sx: at(3), sy: at(4) },
+        .PointerFrame { client_id: 1, pointer_obj: 11 },
+        .PointerEnter { client_id: 2, pointer_obj: 11, serial: 2, surface_obj: 21, sx: at(5), sy: at(6) },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerButton { client_id: 2, pointer_obj: 11, serial: 3, time_ms: 2, button: BTN_LEFT, state: 1 },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerButton { client_id: 1, pointer_obj: 11, serial: 4, time_ms: 3, button: BTN_LEFT, state: 1 },
+        .PointerFrame { client_id: 1, pointer_obj: 11 },
+        .PointerMotion { client_id: 2, pointer_obj: 11, time_ms: 4, sx: at(7), sy: at(6) },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerButton { client_id: 2, pointer_obj: 11, serial: 5, time_ms: 4, button: BTN_LEFT, state: 0 },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+    ]
+    assert out == want
+}
+
+test "single active: the pointer leaves one client for another, and scrolls" {
+    let s = two_clients(.SingleActive)
+    let out: Vec<SeatAction> = []
+    s.send_pointer_move(1, 100, 20, 1, at(0), at(0), mut out)
+    out.clear()
+    s.send_pointer_scroll(2, 200, 21, 2, at(1), at(-15), at(8), at(9), mut out)
+    s.send_pointer_scroll(2, 200, 21, 3, at(0), at(15), at(8), at(9), mut out)
+    let want: Vec<SeatAction> = [
+        .PointerLeave { client_id: 1, pointer_obj: 11, serial: 2, surface_obj: 20 },
+        .PointerFrame { client_id: 1, pointer_obj: 11 },
+        .PointerEnter { client_id: 2, pointer_obj: 11, serial: 3, surface_obj: 21, sx: at(8), sy: at(9) },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerAxis { client_id: 2, pointer_obj: 11, time_ms: 2, axis: 0, value: at(-15) },
+        .PointerAxis { client_id: 2, pointer_obj: 11, time_ms: 2, axis: 1, value: at(1) },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerAxis { client_id: 2, pointer_obj: 11, time_ms: 3, axis: 0, value: at(15) },
+        .PointerFrame { client_id: 2, pointer_obj: 11 },
+    ]
+    assert out == want
+}
+
+test "objects bound after focus are entered at once" {
+    let s = SeatState.new(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.focus_keyboard(1, 100, 20, mut out)
+    s.send_pointer_move(1, 100, 20, 1, at(3), at(4), mut out)
+    assert out.is_empty()
+    s.register_keyboard(1, 10, mut out)
+    s.register_text_input(1, 12, mut out)
+    s.register_pointer(1, 11, mut out)
+    s.register_keyboard(2, 10, mut out)
+    let want: Vec<SeatAction> = [
+        .KeyboardEnter { client_id: 1, keyboard_obj: 10, serial: 2, surface_obj: 20, keys: [] },
+        .KeyboardModifiers { client_id: 1, keyboard_obj: 10, serial: 3, mods: NO_MODS },
+        .TextInputEnter { client_id: 1, text_input_obj: 12, surface_obj: 20 },
+        .PointerEnter { client_id: 1, pointer_obj: 11, serial: 4, surface_obj: 20, sx: at(3), sy: at(4) },
+        .PointerFrame { client_id: 1, pointer_obj: 11 },
+    ]
+    assert out == want
+}
+
+test "text input: text goes to an enabled input with the client's commit count" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    let text = "zażółć gęślą jaźń"
+    assert !s.inject_utf8_text(1, 100, 20, text, mut out)
+    assert out.contains(.TextInputEnter { client_id: 1, text_input_obj: 12, surface_obj: 20 })
+    s.text_input_enable(1, 12)
+    // Enabling is double-buffered.
+    assert !s.inject_utf8_text(1, 100, 20, text, mut out)
+    s.text_input_commit(1, 12)
+    out.clear()
+    assert s.inject_utf8_text(1, 100, 20, text, mut out)
+    s.text_input_commit(1, 12)
+    assert s.inject_utf8_text(1, 100, 20, "x", mut out)
+    let want: Vec<SeatAction> = [
+        .TextInputCommit { client_id: 1, text_input_obj: 12, text: text.clone(), serial: 1 },
+        .TextInputCommit { client_id: 1, text_input_obj: 12, text: "x", serial: 2 },
+    ]
+    assert out == want
+    out.clear()
+    s.text_input_disable(1, 12)
+    s.text_input_commit(1, 12)
+    assert !s.inject_utf8_text(1, 100, 20, text, mut out)
+    assert out.is_empty()
+}
+
+test "text input: requests before enter are ignored but commits count, and leave disables" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.text_input_enable(1, 12)
+    s.text_input_commit(1, 12)
+    assert !s.inject_utf8_text(1, 100, 20, "a", mut out)
+    s.text_input_enable(1, 12)
+    s.text_input_commit(1, 12)
+    out.clear()
+    assert s.inject_utf8_text(1, 100, 20, "a", mut out)
+    let want: Vec<SeatAction> = [.TextInputCommit { client_id: 1, text_input_obj: 12, text: "a", serial: 2 }]
+    assert out == want
+    assert !s.inject_utf8_text(1, 101, 22, "a", mut out)
+}
+
+test "text input: a client's second input cannot be enabled beside the first" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.register_text_input(1, 14, mut out)
+    s.focus_keyboard(1, 100, 20, mut out)
+    for obj in [12u32, 14u32] {
+        s.text_input_enable(1, obj)
+        s.text_input_commit(1, obj)
+    }
+    out.clear()
+    assert s.inject_utf8_text(1, 100, 20, "a", mut out)
+    s.text_input_disable(1, 12)
+    s.text_input_commit(1, 12)
+    // The ignored enable does not come back to life.
+    s.text_input_commit(1, 14)
+    assert !s.inject_utf8_text(1, 100, 20, "a", mut out)
+    assert out.len() == 1
+}
+
+test "text input: long text is split at character boundaries" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.focus_keyboard(1, 100, 20, mut out)
+    s.text_input_enable(1, 12)
+    s.text_input_commit(1, 12)
+    out.clear()
+    let text = "a"
+    for _ in 0..5000 {
+        text.push("ż")
+    }
+    assert s.inject_utf8_text(1, 100, 20, text, mut out)
+    let joined = ""
+    for action in out {
+        let .TextInputCommit { text: part, .. } = action else { continue }
+        assert part.len() <= TEXT_COMMIT_MAX_BYTES
+        joined.push(part)
+    }
+    assert out.len() == 3
+    assert joined == text
+}
+
+test "clipboard: compositor data is offered to every client without focus" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.set_compositor_clipboard("text/html", std.bytes.of_str("<b>old</b>"), mut out)
+    out.clear()
+    s.set_compositor_clipboard("text/plain", std.bytes.of_str("żółw"), mut out)
+    let want: Vec<SeatAction> = [
+        .ClipboardOffer { client_id: 1, data_device_obj: 13, mime_types: ["text/plain"] },
+        .ClipboardOffer { client_id: 2, data_device_obj: 13, mime_types: ["text/plain"] },
+    ]
+    assert out == want
+    assert s.get_compositor_clipboard("text/plain") is .Some(data) && data == std.bytes.of_str("żółw")
+    assert s.get_compositor_clipboard("text/html").is_none()
+    out.clear()
+    s.register_data_device(3, 13, mut out)
+    assert out.contains(.ClipboardOffer { client_id: 3, data_device_obj: 13, mime_types: ["text/plain"] })
+}
+
+test "clipboard: owners replace each other and the old source is cancelled" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    let contents: Map<str, Vec<u8>> = Map.new()
+    contents.insert("text/plain", std.bytes.of_str("a"))
+    contents.insert("UTF8_STRING", std.bytes.of_str("a"))
+    s.set_compositor_contents(move contents, mut out)
+    assert s.clipboard_mimes() == ["text/plain", "UTF8_STRING"]
+    s.set_client_selection(1, 30, ["image/png"], mut out)
+    assert s.clipboard_mimes() == ["image/png"]
+    assert s.get_compositor_clipboard("text/plain").is_none()
+    assert s.client_selection() == .Some(SelectionSource { client_id: 1, source_obj: 30, mime_types: ["image/png"] })
+    out.clear()
+    s.set_client_selection(2, 31, ["text/plain"], mut out)
+    assert out[0] == .ClipboardSourceCancelled { client_id: 1, source_obj: 30 }
+    assert out.len() == 3
+    out.clear()
+    s.remove_data_source(1, 30, mut out)
+    assert out.is_empty()
+    s.remove_data_source(2, 31, mut out)
+    let cleared: Vec<SeatAction> = [
+        .ClipboardOffer { client_id: 1, data_device_obj: 13, mime_types: [] },
+        .ClipboardOffer { client_id: 2, data_device_obj: 13, mime_types: [] },
+    ]
+    assert out == cleared
+}
+
+test "clipboard: under single active only the focused client is offered the selection" {
+    let s = two_clients(.SingleActive)
+    let out: Vec<SeatAction> = []
+    s.set_compositor_clipboard("text/plain", std.bytes.of_str("a"), mut out)
+    assert out.is_empty()
+    s.focus_keyboard(1, 100, 20, mut out)
+    assert out[0] == .ClipboardOffer { client_id: 1, data_device_obj: 13, mime_types: ["text/plain"] }
+    out.clear()
+    s.set_compositor_clipboard("text/html", std.bytes.of_str("a"), mut out)
+    let want: Vec<SeatAction> = [.ClipboardOffer { client_id: 1, data_device_obj: 13, mime_types: ["text/html"] }]
+    assert out == want
+}
+
+test "removing a focused surface or client sends no stale leave" {
+    for policy in [FocusPolicy.SingleActive, FocusPolicy.PerClientSpoofed] {
+        let s = two_clients(policy)
+        let out: Vec<SeatAction> = []
+        s.focus_keyboard(1, 100, 20, mut out)
+        s.send_pointer_move(1, 100, 20, 1, at(0), at(0), mut out)
+        s.text_input_enable(1, 12)
+        s.text_input_commit(1, 12)
+        s.remove_surface(100)
+        out.clear()
+        assert !s.inject_utf8_text(1, 101, 22, "a", mut out)
+        s.send_pointer_move(1, 101, 22, 2, at(0), at(0), mut out)
+        assert out.len() > 0
+        for action in out {
+            assert !is_leave(action)
+        }
+        s.set_client_selection(1, 30, ["text/plain"], mut out)
+        assert s.remove_client(1)
+        assert !s.remove_client(1)
+        assert s.clipboard_mimes().is_empty()
+        out.clear()
+        s.focus_keyboard(2, 200, 21, mut out)
+        s.send_pointer_move(2, 200, 21, 3, at(0), at(0), mut out)
+        s.publish_selection(mut out)
+        assert out.len() > 0
+        for action in out {
+            assert !is_leave(action)
+            assert client_of(action) == 2
+        }
+        out.clear()
+        s.send_key(1, 100, 20, 4, KEY_A, true, mut out)
+        for action in out {
+            assert client_of(action) == 2
+        }
+    }
+}
+
+test "unregistered objects get no events" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.unregister_keyboard(1, 10)
+    s.unregister_pointer(1, 11)
+    s.unregister_text_input(1, 12)
+    s.unregister_data_device(1, 13)
+    s.send_key(1, 100, 20, 1, KEY_A, true, mut out)
+    s.send_pointer_button(1, 100, 20, 1, BTN_LEFT, true, at(0), at(0), mut out)
+    s.set_compositor_clipboard("text/plain", [], mut out)
+    let want: Vec<SeatAction> = [.ClipboardOffer { client_id: 2, data_device_obj: 13, mime_types: ["text/plain"] }]
+    assert out == want
+}
+
+test "serials skip zero when they wrap" {
+    let s = SeatState { last_serial: std.u32.MAX - 1, ..SeatState.new(.SingleActive) }
+    assert s.next_serial() == std.u32.MAX
+    assert s.next_serial() == 1
+    assert s.next_serial() == 2
+}
+
+/// What a client tracks from its events: the surface each of its objects is in.
+@derive(Copy)
+priv struct Entered {
+    keyboard: Option<u32> = .None
+    pointer: Option<u32> = .None
+    text_input: Option<u32> = .None
+}
+
+test "random operations keep every client's enters and leaves paired" {
+    for policy in [FocusPolicy.SingleActive, FocusPolicy.PerClientSpoofed] {
+        verify.property(seed: 41, trials: 200) { mut t =>
+            let s = two_clients(policy)
+            let seen: Vec<Entered> = Vec.filled(3, Entered {})
+            let ok = true
+            for _ in 0..30 {
+                let client = 1 + t.pick(2)
+                let slot = t.pick(2)
+                let surface = client * 100 + slot
+                let obj = 20 + slot.to_u32()
+                let out: Vec<SeatAction> = []
+                match t.pick(5) {
+                    0 => s.focus_keyboard(client, surface, obj, mut out)
+                    1 => s.send_key(client, surface, obj, 0, KEY_A, t.pick(2) == 0, mut out)
+                    2 => s.send_pointer_button(client, surface, obj, 0, BTN_LEFT, true, at(0), at(0), mut out)
+                    3 => s.send_pointer_scroll(client, surface, obj, 0, at(1), at(1), at(1), at(0), mut out)
+                    _ => {
+                        s.remove_surface(surface)
+                        let c = seen[client]
+                        seen[client] = Entered {
+                            keyboard: without(c.keyboard, obj),
+                            pointer: without(c.pointer, obj),
+                            text_input: without(c.text_input, obj),
+                        }
+                    }
+                }
+                for action in out {
+                    ok = ok && track(mut seen, action)
+                    ok = ok && (policy == .SingleActive || client_of(action) == client)
+                }
+                if policy == .SingleActive {
+                    ok = ok && (seen[1].keyboard.is_none() || seen[2].keyboard.is_none())
+                    ok = ok && (seen[1].pointer.is_none() || seen[2].pointer.is_none())
+                }
+            }
+            ok
+        }
+    }
+}
+
+test "the keymap has every section and key the seat can send" {
+    for section in ["xkb_keymap", "xkb_keycodes", "xkb_types", "xkb_compat", "xkb_symbols"] {
+        assert MINIMAL_XKB_KEYMAP.contains(section)
+    }
+    assert MINIMAL_XKB_KEYMAP.starts_with("xkb_keymap {\n")
+    assert MINIMAL_XKB_KEYMAP.ends_with("};")
+    assert !std.bytes.of_str(MINIMAL_XKB_KEYMAP).contains(0)
+    for name in ["Return", "Escape", "Tab", "BackSpace", "Space", "Up", "Down", "Left", "Right", "Ctrl", "Shift", "Alt",
+        "Super", "a", "z", "0", "9", "F1", "F12", "Home", "End", "PageUp", "PageDown", "Delete"] {
+        let .Some(code) = evdev_key_from_name(name) else {
+            std.test.fail_msg(name)
+            continue
+        }
+        assert MINIMAL_XKB_KEYMAP.contains("> = ${code + 8};")
+    }
+}
+
+test "key names map to evdev codes" {
+    let cases: Vec<(str, u32)> = [
+        ("Escape", 1), ("1", 2), ("0", 11), ("BackSpace", 14), ("Tab", 15), ("q", 16), ("p", 25), ("Return", 28),
+        ("Ctrl", 29), ("a", 30), ("l", 38), ("Shift", 42), ("z", 44), ("m", 50), ("Alt", 56), ("Space", 57), ("F1", 59),
+        ("F10", 68), ("F11", 87), ("F12", 88), ("Up", 103), ("Left", 105), ("Right", 106), ("Down", 108), ("Super", 125),
+    ]
+    for c in cases {
+        assert evdev_key_from_name(c.0) == .Some(c.1)
+    }
+    assert evdev_key_from_name("nope").is_none()
+    assert evdev_key_from_name("A").is_none()
+}
+
+priv fn without(entered: Option<u32>, obj: u32) -> Option<u32> {
+    if entered == .Some(obj) { .None } else { entered }
+}
+
+/// Applies `action` to what its client saw; false if the client was told something impossible.
+priv fn track(mut seen: Vec<Entered>, action: SeatAction) -> bool {
+    let c = client_of(action)
+    match action {
+        .KeyboardEnter { surface_obj, .. } => {
+            let ok = seen[c].keyboard.is_none()
+            seen[c].keyboard = .Some(surface_obj)
+            ok
+        }
+        .KeyboardLeave { surface_obj, .. } => {
+            let ok = seen[c].keyboard == .Some(surface_obj)
+            seen[c].keyboard = .None
+            ok
+        }
+        .TextInputEnter { surface_obj, .. } => {
+            let ok = seen[c].text_input.is_none()
+            seen[c].text_input = .Some(surface_obj)
+            ok
+        }
+        .TextInputLeave { surface_obj, .. } => {
+            let ok = seen[c].text_input == .Some(surface_obj)
+            seen[c].text_input = .None
+            ok
+        }
+        .PointerEnter { surface_obj, .. } => {
+            let ok = seen[c].pointer.is_none()
+            seen[c].pointer = .Some(surface_obj)
+            ok
+        }
+        .PointerLeave { surface_obj, .. } => {
+            let ok = seen[c].pointer == .Some(surface_obj)
+            seen[c].pointer = .None
+            ok
+        }
+        .KeyboardKey { .. } => seen[c].keyboard.is_some()
+        .PointerMotion { .. } => seen[c].pointer.is_some()
+        .PointerButton { .. } => seen[c].pointer.is_some()
+        .PointerAxis { .. } => seen[c].pointer.is_some()
+        _ => true
+    }
+}
+
+priv fn is_leave(action: SeatAction) -> bool {
+    match action {
+        .KeyboardLeave { .. } => true
+        .PointerLeave { .. } => true
+        .TextInputLeave { .. } => true
+        _ => false
+    }
+}
+
+priv fn client_of(action: SeatAction) -> u64 {
+    match action {
+        .KeyboardLeave { client_id, .. } => client_id
+        .KeyboardEnter { client_id, .. } => client_id
+        .KeyboardKey { client_id, .. } => client_id
+        .KeyboardModifiers { client_id, .. } => client_id
+        .PointerLeave { client_id, .. } => client_id
+        .PointerEnter { client_id, .. } => client_id
+        .PointerMotion { client_id, .. } => client_id
+        .PointerButton { client_id, .. } => client_id
+        .PointerAxis { client_id, .. } => client_id
+        .PointerFrame { client_id, .. } => client_id
+        .TextInputEnter { client_id, .. } => client_id
+        .TextInputLeave { client_id, .. } => client_id
+        .TextInputCommit { client_id, .. } => client_id
+        .ClipboardOffer { client_id, .. } => client_id
+        .ClipboardSourceCancelled { client_id, .. } => client_id
+    }
+}

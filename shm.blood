@@ -1,0 +1,428 @@
+/// `wl_shm` pools, buffers and software compositing.
+///
+/// [[ShmStore]] owns every client's shared memory. A pool is a linear value holding its mapping and
+/// descriptor, so neither can leak: each pool leaves the store through `release_pool`, when it is
+/// destroyed and its last buffer is gone, or when the store closes.
+///
+/// Pixels are read only through [[std.SharedReadMap]], since the client may write them at any time.
+namespace bwl
+
+/// Largest canvas [[ShmStore.composite_layers]] allocates. Popup positions are the client's, so
+/// without a limit a client could ask for any size.
+pub const MAX_CANVAS_BYTES: u64 = 1_073_741_824
+
+priv const BYTES_PER_PIXEL: u64 = 4
+
+/// The `wl_shm.format` values every compositor must support.
+@derive(Copy, std.Eq, std.Show)
+pub enum ShmFormat {
+    /// Little-endian `0xAARRGGBB` with premultiplied alpha.
+    Argb8888
+    /// Little-endian `0xXXRRGGBB`, opaque.
+    Xrgb8888
+}
+
+/// The format for `wl_shm.format` value `raw`, or `None` when it is not supported.
+pub fn ShmFormat.from_wl(raw: u32) -> Option<ShmFormat> {
+    match raw {
+        0 => .Some(.Argb8888),
+        1 => .Some(.Xrgb8888),
+        _ => .None,
+    }
+}
+
+/// The `wl_shm.format` value to advertise for `f`.
+pub fn ShmFormat.to_wl(f: ShmFormat) -> u32 {
+    match f {
+        .Argb8888 => 0,
+        .Xrgb8888 => 1,
+    }
+}
+
+/// Why a `wl_shm` request or a composite was refused.
+@derive(std.Eq, std.Show)
+pub enum ShmError {
+    /// A pool size that is not positive.
+    InvalidSize
+    ShrinkNotAllowed
+    InvalidFormat { raw: u32 }
+    /// A buffer without pixels, or a canvas too large or not matching its own dimensions.
+    InvalidDimensions
+    InvalidStride
+    /// The buffer does not lie inside its pool.
+    OutOfBounds
+    /// No such pool, or the client has already destroyed it.
+    PoolNotFound
+    BufferNotFound
+    /// The descriptor could not be mapped, or its file is shorter than the pool.
+    MapFailed { detail: str }
+}
+
+/// Names a pool for the life of its store; never reused.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct PoolId {
+    pub raw: u64
+}
+
+/// Names a buffer for the life of its store; never reused.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct BufferId {
+    pub raw: u64
+}
+
+/// A validated `wl_buffer`: all its rows lie inside its pool.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShmBuffer {
+    pub id: BufferId
+    pub pool: PoolId
+    pub offset: u64
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub format: ShmFormat
+    pub destroyed: bool
+    pub busy_count: u32
+}
+
+/// A client's shared memory. Once `destroyed` it takes no more requests, and lives on only for its
+/// `live_buffers`.
+pub linear struct ShmPool {
+    pub id: PoolId
+    pub size: u64
+    /// Kept to map the file again on resize; `None` for a pool made from bytes.
+    priv fd: Option<std.os.Fd>
+    priv map: std.SharedReadMap
+    pub destroyed: bool
+    pub live_buffers: u32
+}
+
+/// All pools and buffers.
+pub linear struct ShmStore {
+    priv pools: Vec<ShmPool>
+    /// Where each pool is in `pools`. IDs are the store's own, so a client can't make them collide.
+    priv pool_slots: Map<u64, u64>
+    priv buffers: Map<u64, ShmBuffer>
+    priv next_id: u64
+}
+
+/// An image of straight (not premultiplied) RGBA8, `width * height * 4` bytes, as `pkg/image` has it.
+@derive(std.Eq, std.Show)
+pub struct PixelCanvas {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// A buffer and where its top-left corner goes.
+@derive(Copy, std.Eq, std.Show)
+pub struct CompositeItem {
+    pub buffer: BufferId
+    pub x: i32
+    pub y: i32
+}
+
+pub fn ShmStore.new() -> ShmStore {
+    ShmStore {
+        pools: Vec.new_linear(),
+        pool_slots: Map.new(),
+        buffers: Map.new(),
+        next_id: 1,
+    }
+}
+
+/// Unmaps every pool and closes every descriptor.
+pub fn ShmStore.close(move store: ShmStore) needs { std.sys.Fs } {
+    let ShmStore { pools, pool_slots: _, buffers: _, next_id: _ } = move store
+    for pool in move pools { release_pool(move pool) }
+}
+
+/// Handles `wl_shm.create_pool`. Takes `fd` whether or not it succeeds.
+pub fn ShmStore.create_pool_fd(mut s: ShmStore, move fd: std.os.Fd, size: i32) -> PoolId
+    needs { std.sys.Fs } fails { ShmError } {
+    if size <= 0 {
+        std.sys.Fs.close_quiet(move fd)
+        fail .InvalidSize
+    }
+    let bytes = size.to_u64()
+    match move (try map_at_least(fd, bytes)) {
+        .Ok(map) => s.add_pool(bytes, .Some(move fd), move map),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+/// Makes a pool from a copy of `bytes`, with no descriptor behind it.
+pub fn ShmStore.create_pool_bytes(mut s: ShmStore, move bytes: Vec<u8>) -> PoolId fails { ShmError } {
+    if bytes.is_empty() { fail .InvalidSize }
+    let size = bytes.len()
+    s.add_pool(size, .None, std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes)))
+}
+
+/// Handles `wl_shm_pool.resize`, which may only grow the pool. On failure the pool is unchanged. A
+/// pool made from bytes grows by zeroes.
+pub fn ShmStore.resize_pool(mut s: ShmStore, pool: PoolId, new_size: i32) needs { std.sys.Fs } fails { ShmError } {
+    let slot = s.live_slot(pool)?
+    let old_size = s.pools[slot].size
+    if new_size < 0 || new_size.to_u64() < old_size { fail .ShrinkNotAllowed }
+    let size = new_size.to_u64()
+    if size == old_size { return }
+    let map = match s.pools[slot].fd {
+        .Some(fd) => map_at_least(fd, size)?,
+        .None => grown_snapshot(s.pools[slot].map, size),
+    }
+    unmap(std.mem.replace(mut s.pools[slot].map, move map))
+    s.pools[slot].size = size
+}
+
+/// Handles `wl_shm_pool.destroy`. The memory stays mapped until the pool's last buffer is destroyed.
+pub fn ShmStore.destroy_pool(mut s: ShmStore, pool: PoolId) needs { std.sys.Fs } fails { ShmError } {
+    let slot = s.live_slot(pool)?
+    s.pools[slot].destroyed = true
+    s.release_if_unused(slot)
+}
+
+/// Handles `wl_shm_pool.create_buffer`.
+pub fn ShmStore.create_buffer(
+    mut s: ShmStore,
+    pool: PoolId,
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format_raw: u32,
+) -> BufferId fails { ShmError } {
+    let slot = s.live_slot(pool)?
+    let .Some(format) = ShmFormat.from_wl(format_raw) else { fail .InvalidFormat { raw: format_raw } }
+    if width <= 0 || height <= 0 { fail .InvalidDimensions }
+    if stride <= 0 || stride.to_u64() < width.to_u64() * BYTES_PER_PIXEL { fail .InvalidStride }
+    if offset < 0 { fail .OutOfBounds }
+    // Every factor is below 2^31, so the end is below 2^63.
+    let end = offset.to_u64() + (height.to_u64() - 1) * stride.to_u64() + width.to_u64() * BYTES_PER_PIXEL
+    if end > s.pools[slot].size { fail .OutOfBounds }
+    s.pools[slot].live_buffers += 1
+    let id = BufferId { raw: s.take_id() }
+    s.buffers.insert(id.raw, ShmBuffer {
+        id,
+        pool,
+        offset: offset.to_u64(),
+        width: width.to_u32(),
+        height: height.to_u32(),
+        stride: stride.to_u32(),
+        format,
+        destroyed: false,
+        busy_count: 0,
+    })
+    id
+}
+
+/// Handles `wl_buffer.destroy`, and frees the pool if it was only waiting for this buffer.
+pub fn ShmStore.destroy_buffer(mut s: ShmStore, buf: BufferId) needs { std.sys.Fs } fails { ShmError } {
+    let .Some(b) = s.buffers.remove(buf.raw) else { fail .BufferNotFound }
+    let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
+    s.pools[slot].live_buffers -= 1
+    s.release_if_unused(slot)
+}
+
+pub fn ShmStore.get_buffer(s: ShmStore, buf: BufferId) -> Option<ShmBuffer> {
+    s.buffers.lookup(buf.raw)
+}
+
+/// A canvas of `(0, 0, 0, 0)`.
+pub fn PixelCanvas.new_transparent(width: u32, height: u32) -> PixelCanvas {
+    PixelCanvas { width, height, rgba: Vec.filled(canvas_bytes(width, height), 0) }
+}
+
+/// A canvas of one straight-alpha colour.
+pub fn PixelCanvas.new_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> PixelCanvas {
+    let len = canvas_bytes(width, height)
+    let rgba: Vec<u8> = Vec.with_capacity(len)
+    let pixel: [u8; 4] = [r, g, b, a]
+    while rgba.len() < len { rgba.push_bytes(pixel) }
+    PixelCanvas { width, height, rgba }
+}
+
+/// Draws `buf` over `canvas` with its top-left corner at `(dst_x, dst_y)`, dropping what falls
+/// outside.
+pub fn ShmStore.blit_buffer(
+    s: ShmStore,
+    buf: BufferId,
+    mut canvas: PixelCanvas,
+    dst_x: i32,
+    dst_y: i32,
+) fails { ShmError } {
+    let .Some(b) = s.get_buffer(buf) else { fail .BufferNotFound }
+    if canvas.rgba.len() != canvas_bytes(canvas.width, canvas.height) { fail .InvalidDimensions }
+    let (src_x, at_x, cols) = clip(dst_x, b.width, canvas.width)
+    let (src_y, at_y, rows) = clip(dst_y, b.height, canvas.height)
+    if cols == 0 || rows == 0 { return }
+    let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
+    let row_bytes = cols * BYTES_PER_PIXEL
+    let row: Vec<u8> = Vec.filled(row_bytes, 0)
+    for y in 0..rows {
+        let from = b.offset + (src_y + y) * b.stride.to_u64() + src_x * BYTES_PER_PIXEL
+        if s.pools[slot].map.copy_out(from, mut row) != row_bytes { fail .OutOfBounds }
+        let to = ((at_y + y) * canvas.width.to_u64() + at_x) * BYTES_PER_PIXEL
+        let dst: [u8] = canvas.rgba.slice_mut(to, to + row_bytes)
+        match b.format {
+            .Xrgb8888 => copy_opaque_row(row.view_of(), mut dst),
+            .Argb8888 => blend_row(row.view_of(), mut dst),
+        }
+    }
+}
+
+/// Draws `layers`, bottom first, on a transparent canvas.
+pub fn ShmStore.composite_layers(
+    s: ShmStore,
+    width: u32,
+    height: u32,
+    layers: [CompositeItem],
+) -> PixelCanvas fails { ShmError } {
+    if width.to_u64() * height.to_u64() > MAX_CANVAS_BYTES / BYTES_PER_PIXEL { fail .InvalidDimensions }
+    let canvas = PixelCanvas.new_transparent(width, height)
+    for layer in layers {
+        s.blit_buffer(layer.buffer, mut canvas, layer.x, layer.y)?
+    }
+    canvas
+}
+
+/// The smallest rectangle `(x, y, width, height)` holding the root window at `(0, 0)` and every
+/// layer. To composite it whole, move each layer by `(-x, -y)`.
+pub fn ShmStore.composite_window_bounds(
+    s: ShmStore,
+    root_w: u32,
+    root_h: u32,
+    layers: [CompositeItem],
+) -> (i32, i32, u32, u32) fails { ShmError } {
+    let left: i32 = 0
+    let top: i32 = 0
+    let right = root_w.to_i64()
+    let bottom = root_h.to_i64()
+    for layer in layers {
+        let .Some(b) = s.get_buffer(layer.buffer) else { fail .BufferNotFound }
+        left = std.num.min(left, layer.x)
+        top = std.num.min(top, layer.y)
+        right = std.num.max(right, layer.x.to_i64() + b.width.to_i64())
+        bottom = std.num.max(bottom, layer.y.to_i64() + b.height.to_i64())
+    }
+    let w = (right - left.to_i64()).to_u64()
+    let h = (bottom - top.to_i64()).to_u64()
+    if w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() { fail .InvalidDimensions }
+    (left, top, w.to_u32(), h.to_u32())
+}
+
+priv fn ShmStore.take_id(mut s: ShmStore) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+priv fn ShmStore.add_pool(
+    mut s: ShmStore,
+    size: u64,
+    move fd: Option<std.os.Fd>,
+    move map: std.SharedReadMap,
+) -> PoolId {
+    let id = PoolId { raw: s.take_id() }
+    s.pool_slots.insert(id.raw, s.pools.len())
+    s.pools.push_linear(ShmPool { id, size, fd: move fd, map: move map, destroyed: false, live_buffers: 0 })
+    id
+}
+
+/// The slot of a pool the client has not destroyed.
+priv fn ShmStore.live_slot(s: ShmStore, pool: PoolId) -> u64 fails { ShmError } {
+    let .Some(slot) = s.pool_slots.lookup(pool.raw) else { fail .PoolNotFound }
+    if s.pools[slot].destroyed { fail .PoolNotFound }
+    slot
+}
+
+/// Frees the pool at `slot` when nothing can use it again. The last pool moves into its place.
+priv fn ShmStore.release_if_unused(mut s: ShmStore, slot: u64) needs { std.sys.Fs } {
+    if !s.pools[slot].destroyed || s.pools[slot].live_buffers > 0 { return }
+    s.pool_slots.remove(s.pools[slot].id.raw)
+    let last = s.pools.len() - 1
+    if slot != last { s.pool_slots.insert(s.pools[last].id.raw, slot) }
+    match move (try s.pools.swap_remove(slot)) {
+        .Ok(pool) => release_pool(move pool),
+        .Err(_) => {},
+    }
+}
+
+priv fn release_pool(move pool: ShmPool) needs { std.sys.Fs } {
+    let ShmPool { id: _, size: _, fd, map, destroyed: _, live_buffers: _ } = move pool
+    unmap(move map)
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {},
+    }
+}
+
+/// `munmap` fails only for a range that was never mapped, so there is nothing to report.
+priv fn unmap(move map: std.SharedReadMap) {
+    let _ = (try std.SharedReadMap.close(move map)).ok()
+}
+
+/// Maps `fd`'s whole file, which must hold at least `size` bytes.
+priv fn map_at_least(fd: std.os.Fd, size: u64) -> std.SharedReadMap needs { std.sys.Fs } fails { ShmError } {
+    let map = std.sys.Fs.mmap_shm_ro_fd(fd) catch { e => fail .MapFailed { detail: "$e" } }
+    let len = map.len()
+    if len < size {
+        unmap(move map)
+        fail .MapFailed { detail: "the pool is $size bytes but its file only $len" }
+    }
+    map
+}
+
+/// A copy of `old` followed by zeroes up to `size`.
+priv fn grown_snapshot(old: std.SharedReadMap, size: u64) -> std.SharedReadMap {
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    old.copy_out(0, mut bytes.slice_mut(0, old.len()))
+    std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+}
+
+priv fn canvas_bytes(width: u32, height: u32) -> u64 {
+    width.to_u64() * height.to_u64() * BYTES_PER_PIXEL
+}
+
+/// Clips `len` pixels placed at `at` to `0..limit`: the first source pixel, the first destination
+/// pixel, and how many remain.
+priv fn clip(at: i32, len: u32, limit: u32) -> (u64, u64, u64) {
+    let first = std.num.max(at.to_i64(), 0)
+    let end = std.num.min(at.to_i64() + len.to_i64(), limit.to_i64())
+    if end <= first { return (0, 0, 0) }
+    ((first - at.to_i64()).to_u64(), first.to_u64(), (end - first).to_u64())
+}
+
+priv fn copy_opaque_row(src: [u8], mut dst: [u8]) {
+    for px in 0..src.len / BYTES_PER_PIXEL {
+        let i = px * BYTES_PER_PIXEL
+        dst[i] = src[i + 2]
+        dst[i + 1] = src[i + 1]
+        dst[i + 2] = src[i]
+        dst[i + 3] = 255
+    }
+}
+
+/// Source-over of premultiplied BGRA `src` onto straight RGBA `dst`.
+priv fn blend_row(src: [u8], mut dst: [u8]) {
+    for px in 0..src.len / BYTES_PER_PIXEL {
+        let i = px * BYTES_PER_PIXEL
+        let a = src[i + 3].to_u32()
+        if a == 0 { continue }
+        // The canvas's share of the result and the result's alpha, both times 255.
+        let under = dst[i + 3].to_u32() * (255 - a)
+        let alpha = a * 255 + under
+        dst[i] = over_channel(src[i + 2], dst[i], under, alpha)
+        dst[i + 1] = over_channel(src[i + 1], dst[i + 1], under, alpha)
+        dst[i + 2] = over_channel(src[i], dst[i + 2], under, alpha)
+        dst[i + 3] = ((alpha + 127) / 255).to_u8()
+    }
+}
+
+/// One straight channel of the blend, rounded once. A client may send a colour above its alpha,
+/// which is not valid premultiplied data, hence the clamp.
+priv fn over_channel(src: u8, dst: u8, under: u32, alpha: u32) -> u8 {
+    let sum = src.to_u32() * 65_025 + dst.to_u32() * under
+    std.num.min((sum + alpha / 2) / alpha, 255).to_u8()
+}

@@ -1,0 +1,956 @@
+/// Tests for the surface tree: the protocol's rules one by one, then every reachable state of small
+/// tables, model checked against the real implementation.
+namespace bwl
+
+priv const TEST_CLIENT: u64 = 7
+
+priv fn test_buffer(raw: u64) -> Option<BufferRef> {
+    .Some(BufferRef { raw })
+}
+
+priv fn test_rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect { x, y, width, height }
+}
+
+/// Attaches `buffer`, damages it and commits.
+priv fn test_draw(mut t: SurfaceTable, id: SurfaceId, buffer: u64) -> CommitOutcome fails { SurfaceError } {
+    t.attach(id, test_buffer(buffer), 0, 0)?
+    t.damage(id, test_rect(0, 0, 10, 10))?
+    t.commit(id)?
+}
+
+priv fn test_configure(mut t: SurfaceTable, id: SurfaceId, serial: u32) fails { SurfaceError } {
+    t.xdg_mark_configure_sent(id, serial)?
+    t.xdg_ack_configure(id, serial)?
+}
+
+priv fn test_toplevel(mut t: SurfaceTable) -> SurfaceId fails { SurfaceError } {
+    let id = t.create_surface(TEST_CLIENT, 10)
+    t.assign_xdg_surface(id)?
+    t.assign_toplevel(id, 640, 480, true)?
+    id
+}
+
+/// A toplevel showing `buffer`.
+priv fn test_mapped_toplevel(mut t: SurfaceTable, buffer: u64) -> SurfaceId fails { SurfaceError } {
+    let id = test_toplevel(mut t)?
+    test_configure(mut t, id, 1)?
+    let _ = test_draw(mut t, id, buffer)?
+    id
+}
+
+priv fn test_child(mut t: SurfaceTable, parent: SurfaceId) -> SurfaceId fails { SurfaceError } {
+    let id = t.create_surface(TEST_CLIENT, 20)
+    t.assign_subsurface(id, parent)?
+    id
+}
+
+priv fn test_positioner(anchor: u32, gravity: u32) -> XdgPositionerState {
+    XdgPositionerState { width: 30, height: 20, anchor_rect: test_rect(100, 200, 50, 11), anchor, gravity, offset_x: 3, offset_y: -4 }
+}
+
+/// The surfaces of `root`'s window, bottom to top.
+priv fn test_stack(t: SurfaceTable, root: SurfaceId) -> Vec<SurfaceId> {
+    [layer.surface for layer in t.collect_window_layers(root)]
+}
+
+/// The error `outcome` holds.
+priv fn test_error<T>(move outcome: Result<T, SurfaceError>) -> Option<SurfaceError> {
+    outcome.err()
+}
+
+priv fn test_seq(t: SurfaceTable, id: SurfaceId) -> u64 {
+    match t.get_view(id) {
+        .Some(s) => s.damage_seq
+        .None => 0
+    }
+}
+
+test "a toplevel maps only after its configure handshake" {
+    let t = SurfaceTable.new()
+    let id = test_toplevel(mut t)?
+    assert test_error(try t.attach(id, test_buffer(1), 0, 0)) == .Some(.UnconfiguredBuffer)
+    let first = t.commit(id)?
+    assert first == CommitOutcome { needs_initial_configure: true }
+
+    t.xdg_mark_configure_sent(id, 5)?
+    t.attach(id, test_buffer(1), 0, 0)?
+    assert test_error(try t.commit(id)) == .Some(.UnconfiguredBuffer)
+    t.xdg_ack_configure(id, 5)?
+    t.damage(id, test_rect(1, 2, 3, 4))?
+    t.add_frame_callback(id, 77)?
+    let mapped = t.commit(id)?
+    assert mapped == CommitOutcome { newly_mapped: true, damaged: true, damage_seq: 1, frame_callbacks: [77] }
+    assert t.get_view(id) is .Some(s) && s.toplevel is .Some(top) && top.mapped
+    assert t.get_view(id) is .Some(s) && s.last_damage == [test_rect(1, 2, 3, 4)]
+    assert t.take_frame_callbacks(id) == [77]
+    assert t.take_frame_callbacks(id) == []
+}
+
+test "a commit releases the buffer it replaces, and only damage raises the sequence" {
+    let t = SurfaceTable.new()
+    let id = test_mapped_toplevel(mut t, 1)?
+    assert t.commit(id)? == CommitOutcome { damage_seq: 1 }
+    assert test_draw(mut t, id, 2)? == CommitOutcome { released_buffers: [BufferRef { raw: 1 }], damaged: true, damage_seq: 2 }
+    // The same buffer again stays in use.
+    assert test_draw(mut t, id, 2)? == CommitOutcome { damaged: true, damage_seq: 3 }
+    t.damage(id, test_rect(0, 0, 0, 9))?
+    assert t.commit(id)? == CommitOutcome { damage_seq: 3 }
+    assert t.destroy_surface(id) == test_buffer(2)
+    assert t.destroy_surface(id) is .None
+    assert t.len() == 0
+}
+
+test "an unmapped toplevel starts over" {
+    let t = SurfaceTable.new()
+    let id = test_mapped_toplevel(mut t, 1)?
+    t.toplevel_set_title(id, "editor")?
+    t.toplevel_set_app_id(id, "org.example.Editor")?
+    t.xdg_set_window_geometry(id, test_rect(5, 5, 90, 90))?
+    let _ = t.commit(id)?
+    assert t.get_view(id) is .Some(s) && s.toplevel is .Some(top) && top.title == "editor" && top.app_id == "org.example.Editor"
+    t.attach(id, .None, 0, 0)?
+    assert t.commit(id)? == CommitOutcome { released_buffers: [BufferRef { raw: 1 }], unmapped: true, damaged: true, damage_seq: 2 }
+    assert t.get_view(id) is .Some(s) && s.window_geometry is .None
+        && s.toplevel == .Some(XdgToplevelState { configured_w: 640, configured_h: 480, activated: true })
+    assert test_error(try t.attach(id, test_buffer(1), 0, 0)) == .Some(.UnconfiguredBuffer)
+    assert t.commit(id)?.needs_initial_configure
+    test_configure(mut t, id, 9)?
+    assert test_draw(mut t, id, 1)?.newly_mapped
+}
+
+test "configure serials are acknowledged once, in order, and across the wrap" {
+    let t = SurfaceTable.new()
+    let id = test_toplevel(mut t)?
+    assert test_error(try t.xdg_ack_configure(id, 1)) == .Some(.InvalidAckSerial)
+    let last = std.u32.MAX
+    t.xdg_mark_configure_sent(id, last - 1)?
+    t.xdg_mark_configure_sent(id, last)?
+    t.xdg_mark_configure_sent(id, 2)?
+    assert test_error(try t.xdg_mark_configure_sent(id, 2)) == .Some(.InvalidAckSerial)
+    assert test_error(try t.xdg_mark_configure_sent(id, last)) == .Some(.InvalidAckSerial)
+    t.xdg_ack_configure(id, last)?
+    assert test_error(try t.xdg_ack_configure(id, last)) == .Some(.InvalidAckSerial)
+    assert test_error(try t.xdg_ack_configure(id, last - 1)) == .Some(.InvalidAckSerial)
+    assert test_error(try t.xdg_ack_configure(id, 3)) == .Some(.InvalidAckSerial)
+    t.xdg_ack_configure(id, 2)?
+}
+
+test "a role is assigned once and checked by every request" {
+    let t = SurfaceTable.new()
+    let top = test_toplevel(mut t)?
+    assert test_error(try t.assign_xdg_surface(top)) == .Some(.RoleAlreadyAssigned)
+    assert test_error(try t.assign_toplevel(top, 0, 0, false)) == .Some(.RoleAlreadyAssigned)
+    let other = t.create_surface(TEST_CLIENT, 11)
+    assert test_error(try t.assign_popup(top, other, test_positioner(0, 0))) == .Some(.RoleAlreadyAssigned)
+    assert test_error(try t.assign_subsurface(top, other)) == .Some(.RoleAlreadyAssigned)
+    assert test_error(try t.assign_cursor(top)) == .Some(.RoleAlreadyAssigned)
+    assert test_error(try t.subsurface_set_position(top, 1, 1)) == .Some(.InvalidRole)
+    assert test_error(try t.assign_toplevel(other, 0, 0, false)) == .Some(.InvalidRole)
+    assert test_error(try t.toplevel_set_title(other, "x")) == .Some(.InvalidRole)
+    t.assign_cursor(other)?
+    t.assign_cursor(other)?
+    assert test_error(try t.assign_xdg_surface(other)) == .Some(.RoleAlreadyAssigned)
+
+    let bare = t.create_surface(TEST_CLIENT, 12)
+    let _ = test_draw(mut t, bare, 4)?
+    assert test_error(try t.assign_xdg_surface(bare)) == .Some(.UnconfiguredBuffer)
+    let half = t.create_surface(TEST_CLIENT, 13)
+    t.assign_xdg_surface(half)?
+    assert test_error(try t.commit(half)) == .Some(.InvalidRole)
+    let missing = SurfaceId { raw: 99 }
+    assert test_error(try t.commit(missing)) == .Some(.NotFound)
+    assert t.collect_window_layers(missing) == []
+}
+
+test "no surface becomes its own ancestor" {
+    let t = SurfaceTable.new()
+    let a = t.create_surface(TEST_CLIENT, 1)
+    let b = t.create_surface(TEST_CLIENT, 2)
+    let c = t.create_surface(TEST_CLIENT, 3)
+    let foreign = t.create_surface(TEST_CLIENT + 1, 1)
+    t.assign_subsurface(b, a)?
+    assert test_error(try t.assign_subsurface(a, b)) == .Some(.CycleDetected)
+    t.assign_subsurface(c, b)?
+    assert test_error(try t.assign_subsurface(a, c)) == .Some(.CycleDetected)
+    assert test_error(try t.assign_subsurface(a, a)) == .Some(.InvalidParent)
+    assert test_error(try t.assign_subsurface(a, SurfaceId { raw: 99 })) == .Some(.InvalidParent)
+    assert test_error(try t.assign_subsurface(foreign, a)) == .Some(.InvalidParent)
+
+    let first = test_toplevel(mut t)?
+    let second = test_toplevel(mut t)?
+    let third = test_toplevel(mut t)?
+    t.toplevel_set_parent(second, .Some(first))?
+    t.toplevel_set_parent(third, .Some(second))?
+    assert test_error(try t.toplevel_set_parent(first, .Some(third))) == .Some(.CycleDetected)
+    assert test_error(try t.toplevel_set_parent(first, .Some(first))) == .Some(.InvalidParent)
+    assert test_error(try t.toplevel_set_parent(first, .Some(a))) == .Some(.InvalidParent)
+    let _ = t.destroy_surface(second)
+    assert t.get_view(third) is .Some(s) && s.toplevel is .Some(top) && top.parent == .Some(first)
+
+    let popup = t.create_surface(TEST_CLIENT, 9)
+    t.assign_xdg_surface(popup)?
+    assert test_error(try t.assign_popup(popup, popup, test_positioner(0, 0))) == .Some(.InvalidParent)
+    assert test_error(try t.assign_popup(popup, SurfaceId { raw: 99 }, test_positioner(0, 0))) == .Some(.InvalidParent)
+    assert test_error(try t.assign_popup(popup, a, test_positioner(0, 0))) == .Some(.InvalidParent)
+}
+
+test "sizes are validated" {
+    let t = SurfaceTable.new()
+    let id = test_toplevel(mut t)?
+    assert test_error(try t.xdg_set_window_geometry(id, test_rect(0, 0, 0, 5))) == .Some(.InvalidGeometry)
+    assert test_error(try t.toplevel_set_min_size(id, -1, 0)) == .Some(.InvalidGeometry)
+    assert test_error(try t.toplevel_set_max_size(id, 0, -1)) == .Some(.InvalidGeometry)
+    t.toplevel_set_min_size(id, 100, 100)?
+    t.toplevel_set_max_size(id, 50, 0)?
+    assert test_error(try t.commit(id)) == .Some(.InvalidGeometry)
+    t.toplevel_set_max_size(id, 100, 0)?
+    let _ = t.commit(id)?
+    let popup = t.create_surface(TEST_CLIENT, 9)
+    t.assign_xdg_surface(popup)?
+    let empty = XdgPositionerState { width: 0, ..test_positioner(0, 0) }
+    assert test_error(try t.assign_popup(popup, id, empty)) == .Some(.InvalidGeometry)
+}
+
+test "a synchronized sub-surface waits for its parent" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let child = test_child(mut t, root)?
+    t.subsurface_set_position(child, 4, 6)?
+    t.add_frame_callback(child, 50)?
+    assert test_draw(mut t, child, 2)? == CommitOutcome {}
+    assert t.get_view(child) is .Some(s) && s.subsurface is .Some(sub) && sub.has_cached_commit && s.committed_buffer is .None
+    // A second commit replaces the buffer that waits; a later attach alone does not.
+    assert test_draw(mut t, child, 3)? == CommitOutcome { released_buffers: [BufferRef { raw: 2 }] }
+    t.attach(child, test_buffer(4), 0, 0)?
+    assert test_stack(t, root) == [root]
+
+    let applied = t.commit(root)?
+    assert applied == CommitOutcome { damaged: true, damage_seq: 2, frame_callbacks: [50] }
+    assert t.collect_window_layers(root) == [
+        RenderLayer { surface: root, buffer: BufferRef { raw: 1 }, x: 0, y: 0 },
+        RenderLayer { surface: child, buffer: BufferRef { raw: 3 }, x: 4, y: 6 },
+    ]
+    assert test_seq(t, child) == 1
+}
+
+test "a desynchronized sub-surface applies at once, unless something above it waits" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let child = test_child(mut t, root)?
+    let grandchild = test_child(mut t, child)?
+    let _ = t.subsurface_set_sync(grandchild, false)?
+    assert test_draw(mut t, grandchild, 3)? == CommitOutcome {}
+    assert test_draw(mut t, child, 2)? == CommitOutcome {}
+    // Leaving synchronized mode applies the whole subtree.
+    let flushed = t.subsurface_set_sync(child, false)?
+    assert flushed == CommitOutcome { newly_mapped: true, damaged: true, damage_seq: 1 }
+    assert test_stack(t, root) == [root, child, grandchild]
+    let drawn = test_draw(mut t, grandchild, 5)?
+    assert drawn == CommitOutcome { released_buffers: [BufferRef { raw: 3 }], damaged: true, damage_seq: 2 }
+    // A position still waits for the parent.
+    t.subsurface_set_position(child, 7, 8)?
+    let _ = t.commit(child)?
+    assert t.get_view(child) is .Some(s) && s.subsurface is .Some(sub) && sub.x == 0
+    let _ = t.commit(root)?
+    assert t.get_view(child) is .Some(s) && s.subsurface is .Some(sub) && sub.x == 7 && sub.y == 8
+}
+
+test "stacking follows place_above and place_below at the parent's commit" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let a = test_child(mut t, root)?
+    let b = test_child(mut t, root)?
+    let c = test_child(mut t, root)?
+    let inner = test_child(mut t, a)?
+    let drawn: [(SurfaceId, u64); 4] = [(inner, 9), (a, 2), (b, 3), (c, 4)]
+    for (id, buffer) in drawn {
+        let _ = test_draw(mut t, id, buffer)?
+    }
+    t.subsurface_set_position(a, 10, 20)?
+    t.subsurface_set_position(inner, 1, 2)?
+    let _ = t.commit(a)?
+    let _ = t.commit(root)?
+    assert test_stack(t, root) == [root, a, inner, b, c]
+    assert t.collect_window_layers(root)[2] == RenderLayer { surface: inner, buffer: BufferRef { raw: 9 }, x: 11, y: 22 }
+
+    t.subsurface_place_below(c, root)?
+    t.subsurface_place_above(a, b)?
+    assert test_stack(t, root) == [root, a, inner, b, c]
+    let seq = test_seq(t, root)
+    let moved = t.commit(root)?
+    assert moved.damaged && moved.damage_seq == seq + 1
+    assert test_stack(t, root) == [c, root, b, a, inner]
+    t.subsurface_place_below(b, c)?
+    t.subsurface_place_above(a, root)?
+    let _ = t.commit(root)?
+    assert test_stack(t, root) == [b, c, root, a, inner]
+
+    assert test_error(try t.subsurface_place_above(a, a)) == .Some(.InvalidParent)
+    assert test_error(try t.subsurface_place_above(a, inner)) == .Some(.InvalidParent)
+
+    // Content comes back with its parent's, and destroying a parent hides its children for good.
+    t.attach(a, .None, 0, 0)?
+    let _ = t.commit(a)?
+    let _ = t.commit(root)?
+    assert test_stack(t, root) == [b, c, root]
+    let _ = t.destroy_surface(a)
+    assert test_stack(t, root) == [b, c, root]
+    t.subsurface_set_position(inner, 3, 3)?
+    assert t.get_view(inner) is .Some(s) && s.role == .Subsurface && s.subsurface is .None
+}
+
+test "a stacking change of a synchronized parent waits with its commit" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let mid = test_child(mut t, root)?
+    let leaf = test_child(mut t, mid)?
+    let _ = test_draw(mut t, leaf, 3)?
+    let _ = test_draw(mut t, mid, 2)?
+    let _ = t.commit(root)?
+    t.subsurface_place_below(leaf, mid)?
+    t.subsurface_set_position(leaf, 5, 5)?
+    let _ = t.commit(mid)?
+    // Asked for after mid's commit, so not part of it.
+    t.subsurface_set_position(leaf, 6, 6)?
+    assert test_stack(t, root) == [root, mid, leaf]
+    let _ = t.commit(root)?
+    assert t.collect_window_layers(root)[1] == RenderLayer { surface: leaf, buffer: BufferRef { raw: 3 }, x: 5, y: 5 }
+    assert test_stack(t, root) == [root, leaf, mid]
+}
+
+test "destroying a surface gives back every buffer it held" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let child = test_child(mut t, root)?
+    let _ = test_draw(mut t, child, 2)?
+    let _ = t.commit(root)?
+    let _ = test_draw(mut t, child, 3)?
+    assert t.destroy_surface(child) == test_buffer(2)
+    assert t.take_orphaned_buffers() == [BufferRef { raw: 3 }]
+    assert t.take_orphaned_buffers() == []
+    let waiting = test_child(mut t, root)?
+    let _ = test_draw(mut t, waiting, 4)?
+    assert t.destroy_surface(waiting) == test_buffer(4)
+    assert t.take_orphaned_buffers() == []
+}
+
+test "a positioner places by anchor, gravity and offset" {
+    // The anchor rectangle is (100, 200) 50x11, the popup 30x20, the offset (3, -4).
+    let expected: [(i32, i32); 9] = [
+        (113, 191), // none
+        (113, 176), // top
+        (113, 207), // bottom
+        (73, 191), // left
+        (153, 191), // right
+        (73, 176), // top left
+        (73, 207), // bottom left
+        (153, 176), // top right
+        (153, 207), // bottom right
+    ]
+    for i in 0..9 {
+        let edge = i.to_u32()
+        let (x, y) = expected[i]
+        assert compute_popup_rect(test_positioner(edge, edge)) == test_rect(x, y, 30, 20)
+    }
+    // A menu under a button: anchored bottom left, growing to the bottom right.
+    let menu = test_positioner(bwl.proto.xdg_shell.XDG_POSITIONER_ANCHOR_BOTTOM_LEFT, bwl.proto.xdg_shell.XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)
+    assert compute_popup_rect(menu) == test_rect(103, 207, 30, 20)
+    let huge = XdgPositionerState { width: 1, height: 1, anchor_rect: test_rect(std.i32.MAX, std.i32.MIN, std.i32.MAX, 1), anchor: 4, gravity: 5, offset_x: 9, offset_y: -9 }
+    assert compute_popup_rect(huge) == test_rect(std.i32.MAX, std.i32.MIN, 1, 1)
+}
+
+test "mapped popups are drawn on top of their window" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    t.xdg_set_window_geometry(root, test_rect(10, 10, 80, 80))?
+    let menu = t.create_surface(TEST_CLIENT, 30)
+    t.assign_xdg_surface(menu)?
+    t.assign_popup(menu, root, test_positioner(5, 8))?
+    let child = test_child(mut t, root)?
+    let _ = test_draw(mut t, child, 2)?
+    let _ = t.commit(root)?
+    assert t.commit(menu)?.needs_initial_configure
+    assert test_stack(t, root) == [root, child]
+    test_configure(mut t, menu, 2)?
+    t.xdg_set_window_geometry(menu, test_rect(2, 3, 26, 14))?
+    assert test_draw(mut t, menu, 3)?.newly_mapped
+
+    let nested = t.create_surface(TEST_CLIENT, 31)
+    t.assign_xdg_surface(nested)?
+    t.assign_popup(nested, menu, test_positioner(5, 8))?
+    test_configure(mut t, nested, 3)?
+    let _ = test_draw(mut t, nested, 4)?
+    // Geometry (103, 196) from each parent's window corner, less the popup's own shadow.
+    assert t.collect_window_layers(root) == [
+        RenderLayer { surface: root, buffer: BufferRef { raw: 1 }, x: 0, y: 0 },
+        RenderLayer { surface: child, buffer: BufferRef { raw: 2 }, x: 0, y: 0 },
+        RenderLayer { surface: menu, buffer: BufferRef { raw: 3 }, x: 111, y: 203 },
+        RenderLayer { surface: nested, buffer: BufferRef { raw: 4 }, x: 216, y: 402 },
+    ]
+    t.attach(menu, .None, 0, 0)?
+    assert t.commit(menu)?.unmapped
+    assert test_stack(t, root) == [root, child]
+    let _ = t.destroy_surface(menu)
+    assert t.get_view(nested) is .Some(s) && s.role == .Popup && s.popup is .None
+    assert test_error(try test_draw(mut t, nested, 5)) == .Some(.UnconfiguredBuffer)
+}
+
+test "extreme offsets and deep trees do not trap" {
+    let t = SurfaceTable.new()
+    let root = t.create_surface(TEST_CLIENT, 1)
+    let parent = root
+    for i in 0..2000 {
+        let child = test_child(mut t, parent)?
+        t.subsurface_set_position(child, std.i32.MAX, std.i32.MIN)?
+        let _ = test_draw(mut t, child, i + 2)?
+        let _ = t.commit(parent)?
+        parent = child
+    }
+    let _ = test_draw(mut t, root, 1)?
+    let layers = t.collect_window_layers(root)
+    assert layers.len() == 2001
+    assert layers[2000].x == std.i32.MAX && layers[2000].y == std.i32.MIN
+}
+
+/// One client request or compositor act on surface `id`. `Parent` operations name the other surface.
+@derive(Copy, std.Eq, std.Show)
+priv enum SurfaceOp {
+    Attach { slot: u64 }
+    Detach
+    Damage
+    Frame
+    TakeFrames
+    Commit
+    AssignXdg
+    AssignToplevel
+    AssignPopup { parent: SurfaceId }
+    AssignSubsurface { parent: SurfaceId }
+    SetParent { parent: SurfaceId }
+    Configure
+    Ack { ahead: u32 }
+    Sync { on: bool }
+    Move { x: i32 }
+    PlaceAbove { sibling: SurfaceId }
+    PlaceBelow { sibling: SurfaceId }
+    Destroy
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct SurfaceAct {
+    id: SurfaceId
+    op: SurfaceOp
+}
+
+/// What a step did wrong, which no state alone can show.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SurfaceFault {
+    None
+    /// `damage_seq` fell, or rose without the outcome saying so.
+    SequenceBroken
+    /// A buffer left the table unreleased, or was released while in use.
+    BufferLost
+    /// A frame callback vanished or was queued twice.
+    CallbackLost
+    /// The outcome's map transition disagrees with the state.
+    TransitionWrong
+    /// A refused operation changed the table.
+    RefusalChanged
+}
+
+priv fn model_fault_name(fault: SurfaceFault) -> str {
+    match fault {
+        .None => "none"
+        .SequenceBroken => "sequence"
+        .BufferLost => "buffer"
+        .CallbackLost => "callback"
+        .TransitionWrong => "transition"
+        .RefusalChanged => "refusal"
+    }
+}
+
+/// A bug put into the implementation's answers, to show that the checks see it.
+@derive(Copy, std.Eq)
+priv enum SurfacePlant {
+    None
+    ForgetRelease
+    RewindSequence
+    DropCallbacks
+    DuplicateChild
+    KeepMapped
+    Cycle
+    StuckCache
+    ForgetTransition
+    ChangeOnRefusal
+}
+
+@derive(std.Eq, std.Hash)
+priv struct SurfaceModelState {
+    table: SurfaceTable
+    fault: SurfaceFault
+}
+
+/// The operations a model run tries. `count` surfaces, each with `slots` buffers of its own. A run
+/// leaves out what `false` switches off: together the runs cover every pairing that matters, and each
+/// stays small enough to finish.
+@derive(Copy)
+priv struct SurfaceModel {
+    count: u64
+    slots: u64
+    xdg: bool = false
+    damage: bool = false
+    frames: bool = false
+    /// Switching sub-surfaces between synchronized and desynchronized.
+    sync: bool = false
+    /// Moving and restacking sub-surfaces.
+    arrange: bool = false
+    plant: SurfacePlant = .None
+}
+
+priv fn model_buffer(id: SurfaceId, slot: u64) -> BufferRef {
+    BufferRef { raw: id.raw * 10 + slot }
+}
+
+/// Buffers a table holds from commits, each once.
+priv fn model_held(t: SurfaceTable) -> Vec<BufferRef> {
+    let held: Vec<BufferRef> = []
+    for i in 0..t.surfaces.len() {
+        if t.surfaces[i].committed_buffer is .Some(buffer) {
+            held.push(buffer)
+        }
+        let waiting: Option<BufferRef> = match t.surfaces[i].cached {
+            .Some(change) => surface_attached(change.buffer)
+            .None => .None
+        }
+        if waiting is .Some(buffer) && !held.contains(buffer) {
+            held.push(buffer)
+        }
+    }
+    held
+}
+
+priv fn model_callbacks(t: SurfaceTable) -> u64 {
+    let count: u64 = 0
+    for i in 0..t.surfaces.len() {
+        count += t.surfaces[i].pending_frame_callbacks.len() + t.surfaces[i].frame_callbacks.len()
+        if t.surfaces[i].cached is .Some(change) {
+            count += change.frame_callbacks.len()
+        }
+    }
+    count
+}
+
+priv fn model_has_content(t: SurfaceTable, id: SurfaceId) -> bool {
+    t.get_view(id) is .Some(s) && s.committed_buffer.is_some()
+}
+
+/// Runs `act` on the real table.
+priv fn model_run(mut t: SurfaceTable, act: SurfaceAct, mut released: Vec<BufferRef>) -> Option<CommitOutcome> fails { SurfaceError } {
+    let id = act.id
+    match act.op {
+        .Attach(slot) => t.attach(id, .Some(model_buffer(id, slot)), 0, 0)?
+        .Detach => t.attach(id, .None, 0, 0)?
+        .Damage => t.damage(id, test_rect(0, 0, 1, 1))?
+        .Frame => t.add_frame_callback(id, 1)?
+        .TakeFrames => {
+            let _ = t.take_frame_callbacks(id)
+        }
+        .Commit => return .Some(t.commit(id)?)
+        .AssignXdg => t.assign_xdg_surface(id)?
+        .AssignToplevel => t.assign_toplevel(id, 0, 0, false)?
+        .AssignPopup(parent) => t.assign_popup(id, parent, test_positioner(0, 0))?
+        .AssignSubsurface(parent) => t.assign_subsurface(id, parent)?
+        .SetParent(parent) => t.toplevel_set_parent(id, .Some(parent))?
+        .Configure => t.xdg_mark_configure_sent(id, model_serials(t, id).pending + 1)?
+        .Ack(ahead) => t.xdg_ack_configure(id, model_serials(t, id).acked + ahead)?
+        .Sync(on) => return .Some(t.subsurface_set_sync(id, on)?)
+        .Move(x) => t.subsurface_set_position(id, x, 0)?
+        .PlaceAbove(sibling) => t.subsurface_place_above(id, sibling)?
+        .PlaceBelow(sibling) => t.subsurface_place_below(id, sibling)?
+        .Destroy => {
+            if t.destroy_surface(id) is .Some(buffer) {
+                released.push(buffer)
+            }
+            released.append_move(t.take_orphaned_buffers())
+        }
+    }
+    .None
+}
+
+priv fn model_serials(t: SurfaceTable, id: SurfaceId) -> ConfigureState {
+    let none = ConfigureState { pending: 0, acked: 0, sent: false }
+    match t.get_view(id) {
+        .Some(s) => surface_configure_state(s) ?? none
+        .None => none
+    }
+}
+
+/// Changes the table as a buggy implementation would have.
+priv fn model_plant(m: SurfaceModel, before: SurfaceTable, mut t: SurfaceTable, act: SurfaceAct, mut released: Vec<BufferRef>) {
+    let .Some(at) = surface_find(t, act.id) else { return }
+    match m.plant {
+        .None | .ForgetTransition | .ChangeOnRefusal => {}
+        .ForgetRelease => released.clear()
+        .RewindSequence => if act.op is .Commit { t.surfaces[at].damage_seq = 0 }
+        .DropCallbacks => if act.op is .Commit { t.surfaces[at].frame_callbacks.clear() }
+        .DuplicateChild => if act.op is .AssignSubsurface(parent) {
+            if surface_find(t, parent) is .Some(above) && t.surfaces[at].role == .Subsurface { t.surfaces[above].pending_below.push(act.id) }
+        }
+        .KeepMapped => if model_has_content(before, act.id) && !model_has_content(t, act.id) { surface_set_mapped(mut t.surfaces[at], true) }
+        .Cycle => if act.op is .AssignSubsurface(parent) {
+            if surface_find(t, parent) is .Some(above) {
+                t.surfaces[at].subsurface = .Some(SubsurfaceState { parent })
+                t.surfaces[above].subsurface = .Some(SubsurfaceState { parent: act.id })
+            }
+        }
+        .StuckCache => if act.op is .Sync(on) && !on && before.surfaces[at].subsurface is .Some(sub) {
+            t.surfaces[at].cached = before.surfaces[at].cached.clone()
+            t.surfaces[at].subsurface = .Some(SubsurfaceState { sync: false, ..sub })
+        }
+    }
+}
+
+/// What the step from `before` to `after` broke.
+priv fn model_fault(before: SurfaceTable, after: SurfaceTable, act: SurfaceAct, outcome: Option<CommitOutcome>, released: Vec<BufferRef>) -> SurfaceFault {
+    let raised = false
+    for i in 0..after.surfaces.len() {
+        let id = after.surfaces[i].id
+        let (old, new) = (test_seq(before, id), test_seq(after, id))
+        if new < old || new > old + 1 {
+            return .SequenceBroken
+        }
+        raised = raised || new > old
+    }
+    if outcome is .Some(out) && (out.damaged != raised || out.damage_seq != test_seq(after, act.id)) {
+        return .SequenceBroken
+    }
+
+    let incoming = model_held(before)
+    if act.op is .Commit {
+        if before.get_view(act.id) is .Some(s) {
+            if surface_attached(s.pending_buffer) is .Some(buffer) && !incoming.contains(buffer) {
+                incoming.push(buffer)
+            }
+        }
+    }
+    let kept = model_held(after)
+    if incoming.len() != kept.len() + released.len() {
+        return .BufferLost
+    }
+    for buffer in incoming {
+        if kept.contains(buffer) == released.contains(buffer) {
+            return .BufferLost
+        }
+    }
+
+    if act.op is .Commit | .Sync(_) && model_callbacks(before) != model_callbacks(after) {
+        return .CallbackLost
+    }
+    if outcome is .Some(out) && before.get_view(act.id) is .Some(s) && s.role != .Unassigned {
+        let (had, has) = (model_has_content(before, act.id), model_has_content(after, act.id))
+        if out.newly_mapped != (has && !had) || out.unmapped != (had && !has) {
+            return .TransitionWrong
+        }
+    }
+    .None
+}
+
+/// Folds counters the implementation only compares: `damage_seq` to "never" or "ever", serials to their
+/// distance. Behaviour does not depend on more, so the finite model covers runs of any length.
+priv fn model_normalize(mut t: SurfaceTable) {
+    for i in 0..t.surfaces.len() {
+        t.surfaces[i].last_damage.clear()
+        if t.surfaces[i].damage_seq > 1 {
+            t.surfaces[i].damage_seq = 1
+        }
+        if surface_configure_state(t.surfaces[i]) is .Some(state) && state.acked > 1 {
+            let back = state.acked - 1
+            surface_set_configure_state(mut t.surfaces[i], ConfigureState { acked: 1, pending: state.pending - back, sent: state.sent })
+        }
+    }
+}
+
+/// The first rule `t` breaks.
+priv fn model_broken_rule(t: SurfaceTable) -> Option<str> {
+    for i in 0..t.surfaces.len() {
+        if surface_broken_rule(t, t.surfaces[i]) is .Some(rule) {
+            return .Some(rule)
+        }
+    }
+    .None
+}
+
+/// Whether `s` hangs on a sub-surface that lost its parent. Such a tree is never shown again, so a
+/// commit cached in it may wait for the next one.
+priv fn model_is_inert(t: SurfaceTable, s: SurfaceState) -> bool {
+    if s.role == .Subsurface && s.subsurface is .None {
+        return true
+    }
+    let next = surface_tree_parent(s)
+    while next is .Some(id) {
+        let .Some(at) = surface_find(t, id) else { return false }
+        if t.surfaces[at].role == .Subsurface && t.surfaces[at].subsurface is .None {
+            return true
+        }
+        next = surface_tree_parent(t.surfaces[at])
+    }
+    false
+}
+
+priv fn surface_broken_rule(t: SurfaceTable, s: SurfaceState) -> Option<str> {
+    let mapped = (s.toplevel is .Some(top) && top.mapped) || (s.popup is .Some(popup) && popup.mapped)
+    if surface_configure_state(s) is .Some(state) {
+        if mapped != s.committed_buffer.is_some() {
+            return .Some("mapped-without-buffer")
+        }
+        if mapped && (!state.sent || state.acked == 0) {
+            return .Some("mapped-unconfigured")
+        }
+    }
+    let role_agrees = (s.toplevel is .None || s.role == .Toplevel)
+        && (s.popup is .None || s.role == .Popup)
+        && (s.subsurface is .None || s.role == .Subsurface)
+        && s.has_xdg_surface == (s.role is .Toplevel | .Popup || (s.role == .Unassigned && s.has_xdg_surface))
+    if !role_agrees {
+        return .Some("role-mismatch")
+    }
+
+    let steps: u64 = 0
+    let next = surface_tree_parent(s)
+    while next is .Some(id) {
+        steps += 1
+        if steps > t.surfaces.len() {
+            return .Some("cycle")
+        }
+        let .Some(at) = surface_find(t, id) else { return .Some("dangling-parent") }
+        next = surface_tree_parent(t.surfaces[at])
+    }
+    if s.toplevel is .Some(top) && top.parent is .Some(parent) {
+        if parent == s.id || surface_find(t, parent) is .None {
+            return .Some("dangling-parent")
+        }
+    }
+
+    if s.subsurface is .Some(sub) {
+        if sub.has_cached_commit != s.cached.is_some() {
+            return .Some("cache-flag")
+        }
+        if s.cached.is_some() && !surface_is_synchronized(t, s.id) && !model_is_inert(t, s) {
+            return .Some("stuck-cache")
+        }
+    }
+    let children: Vec<SurfaceId> = [other.id for other in t.surfaces if other.subsurface is .Some(sub) && sub.parent == s.id]
+    if !same_members(s.subsurfaces_below, s.subsurfaces_above, children) || !same_members(s.pending_below, s.pending_above, children) {
+        return .Some("child-list")
+    }
+    if s.cached is .Some(change) {
+        let below = [place.surface for place in change.below]
+        let above = [place.surface for place in change.above]
+        if !same_members(below, above, children) {
+            return .Some("child-list")
+        }
+    }
+
+    let drawn: Vec<SurfaceId> = []
+    for layer in t.collect_window_layers(s.id) {
+        if drawn.contains(layer.surface) || !model_has_content(t, layer.surface) {
+            return .Some("layers")
+        }
+        drawn.push(layer.surface)
+    }
+    .None
+}
+
+/// Whether `below` and `above` together hold each of `children` exactly once.
+priv fn same_members(below: Vec<SurfaceId>, above: Vec<SurfaceId>, children: Vec<SurfaceId>) -> bool {
+    if below.len() + above.len() != children.len() {
+        return false
+    }
+    for child in children {
+        if !below.contains(child) && !above.contains(child) {
+            return false
+        }
+    }
+    true
+}
+
+impl verify.Model<SurfaceModelState, SurfaceAct> for SurfaceModel {
+    fn init(m: Self, mut out: Vec<SurfaceModelState>) {
+        let table = SurfaceTable.new()
+        for _ in 0..m.count {
+            let _ = table.create_surface(TEST_CLIENT, 1)
+        }
+        out.push(SurfaceModelState { table: move table, fault: .None })
+    }
+
+    /// Everything a client may ask for, refused or not. Damage and callbacks are offered while none are
+    /// queued, and configures while at most one is unanswered, which keeps the model finite.
+    fn actions(m: Self, state: SurfaceModelState, mut out: Vec<SurfaceAct>) {
+        for i in 0..state.table.surfaces.len() {
+            let id = state.table.surfaces[i].id
+            for slot in 0..m.slots {
+                out.push(SurfaceAct { id, op: .Attach(slot) })
+            }
+            out.push(SurfaceAct { id, op: .Detach })
+            out.push(SurfaceAct { id, op: .Commit })
+            out.push(SurfaceAct { id, op: .Destroy })
+            if m.sync {
+                out.push(SurfaceAct { id, op: .Sync(true) })
+                out.push(SurfaceAct { id, op: .Sync(false) })
+            }
+            if m.arrange {
+                out.push(SurfaceAct { id, op: .Move(0) })
+                out.push(SurfaceAct { id, op: .Move(1) })
+            }
+            let waiting = state.table.surfaces[i].cached
+            let quiet = waiting is .None || (waiting is .Some(change) && change.damage.is_empty())
+            if m.damage && quiet && state.table.surfaces[i].pending_damage.is_empty() {
+                out.push(SurfaceAct { id, op: .Damage })
+            }
+            if m.frames {
+                if model_callbacks(state.table) == 0 {
+                    out.push(SurfaceAct { id, op: .Frame })
+                }
+                out.push(SurfaceAct { id, op: .TakeFrames })
+            }
+            if m.xdg {
+                out.push(SurfaceAct { id, op: .AssignXdg })
+                out.push(SurfaceAct { id, op: .AssignToplevel })
+                let serials = model_serials(state.table, id)
+                if serials.pending - serials.acked < 2 {
+                    out.push(SurfaceAct { id, op: .Configure })
+                }
+                for ahead in 0..4 {
+                    out.push(SurfaceAct { id, op: .Ack(ahead.to_u32()) })
+                }
+            }
+            for raw in 1..=m.count {
+                let other = SurfaceId { raw }
+                out.push(SurfaceAct { id, op: .AssignSubsurface(other) })
+                if m.arrange {
+                    out.push(SurfaceAct { id, op: .PlaceAbove(other) })
+                    out.push(SurfaceAct { id, op: .PlaceBelow(other) })
+                }
+                if m.xdg {
+                    out.push(SurfaceAct { id, op: .AssignPopup(other) })
+                    out.push(SurfaceAct { id, op: .SetParent(other) })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, state: SurfaceModelState, act: SurfaceAct) -> Option<SurfaceModelState> {
+        let table = state.table.clone()
+        let released: Vec<BufferRef> = []
+        let result = try model_run(mut table, act, mut released)
+        let outcome: Option<CommitOutcome> = match result {
+            .Ok(done) => done.clone()
+            .Err(_) => {
+                if m.plant is .ChangeOnRefusal {
+                    table.next_id += 1
+                }
+                let fault: SurfaceFault = if table == state.table { .None } else { .RefusalChanged }
+                return .Some(SurfaceModelState { table: move table, fault })
+            }
+        }
+        if outcome is .Some(out) {
+            released.append_copy(out.released_buffers)
+            if m.plant is .ForgetTransition {
+                outcome = .Some(CommitOutcome { newly_mapped: false, damaged: out.damaged, damage_seq: out.damage_seq })
+            }
+        }
+        model_plant(m, state.table, mut table, act, mut released)
+        let fault = model_fault(state.table, table, act, outcome, released)
+        model_normalize(mut table)
+        .Some(SurfaceModelState { table: move table, fault })
+    }
+
+    fn check(_m: Self, state: SurfaceModelState, mut broken: Vec<verify.FailureId>) {
+        if state.fault != .None {
+            broken.push(verify.FailureId.invariant("step", verify.FailureKind.Custom(model_fault_name(state.fault))))
+        }
+        if model_broken_rule(state.table) is .Some(rule) {
+            broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom(rule)))
+        }
+    }
+}
+
+/// Walks every reachable state of `m` and requires a proof over exactly this graph, so that a change
+/// that makes operations unreachable does not pass unnoticed.
+priv fn model_prove(m: SurfaceModel, states: u64, edges: u64) needs { std.test.Asserts } {
+    let run = verify.spec<SurfaceModel, SurfaceModelState, SurfaceAct>(m).try_explore(.{ name: "surfaces" })
+    run.verdict.assert_proved()
+    if run.verdict is .Proved { stats: .Graph { states: found_states, edges: found_edges, .. } } {
+        if found_states != states || found_edges != edges {
+            std.test.fail_msg("proved ${found_states} states and ${found_edges} edges, not ${states} and ${edges}")
+        }
+    }
+}
+
+priv fn model_caught(name: str, m: SurfaceModel, op: str, kind: str) -> verify.BreakVerdict {
+    let run = verify.spec<SurfaceModel, SurfaceModelState, SurfaceAct>(m).try_explore(.{ name: "planted", max_states: .Some(20_000) })
+    verify.breaks(name, run.verdict, op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "proved: roles, configures, damage and commits of two surfaces" {
+    model_prove(SurfaceModel { count: 2, slots: 1, xdg: true, damage: true }, 64763, 2222244)
+}
+
+test "proved: buffer swaps of two surfaces in every role" {
+    model_prove(SurfaceModel { count: 2, slots: 2, xdg: true }, 40689, 1436976)
+}
+
+test "proved: frame callbacks of two surfaces in every role" {
+    model_prove(SurfaceModel { count: 2, slots: 1, xdg: true, frames: true }, 76505, 2731094)
+}
+
+test "proved: buffer swaps of an arranged sub-surface" {
+    model_prove(SurfaceModel { count: 2, slots: 2, sync: true, arrange: true }, 49601, 1485120)
+}
+
+test "proved: damage of an arranged sub-surface" {
+    model_prove(SurfaceModel { count: 2, slots: 1, sync: true, arrange: true, damage: true }, 67951, 1959354)
+}
+
+test "proved: frame callbacks of an arranged sub-surface" {
+    model_prove(SurfaceModel { count: 2, slots: 1, sync: true, arrange: true, frames: true }, 73306, 2220462)
+}
+
+test "proved: nested sub-surfaces" {
+    model_prove(SurfaceModel { count: 3, slots: 1, sync: true }, 317980, 8366490)
+}
+
+test "the models reach the states they are about" {
+    let m = SurfaceModel { count: 2, slots: 1, xdg: true, damage: true }
+    let space = verify.spec<SurfaceModel, SurfaceModelState, SurfaceAct>(m).explore(.{ name: "surfaces" })
+    let (popups, children, waiting, inert) = (false, false, false, false)
+    for i in 0..space.states_len() {
+        let .Some(state) = space.get_cloned(i) else { continue }
+        for k in 0..state.table.surfaces.len() {
+            let window = state.table.collect_window_layers(state.table.surfaces[k].id).len() == 2
+            for j in 0..state.table.surfaces.len() {
+                popups = popups || (window && state.table.surfaces[j].popup is .Some(popup) && popup.mapped)
+                children = children || (window && state.table.surfaces[j].role == .Subsurface)
+            }
+            waiting = waiting || (state.table.surfaces[k].cached.is_some() && state.table.surfaces[k].committed_buffer.is_some())
+            inert = inert || model_is_inert(state.table, state.table.surfaces[k])
+        }
+    }
+    assert popups && children && waiting && inert
+}
+
+test "the checks catch planted bugs" {
+    let xdg = SurfaceModel { count: 2, slots: 2, xdg: true }
+    let tree = SurfaceModel { count: 2, slots: 1, sync: true, frames: true }
+    verify.assert_all_break([
+        model_caught("forget_release", SurfaceModel { plant: .ForgetRelease, ..xdg }, "step", "buffer"),
+        model_caught("rewind_sequence", SurfaceModel { plant: .RewindSequence, ..xdg }, "step", "sequence"),
+        model_caught("drop_callbacks", SurfaceModel { plant: .DropCallbacks, ..tree }, "step", "callback"),
+        model_caught("forget_transition", SurfaceModel { plant: .ForgetTransition, ..xdg }, "step", "transition"),
+        model_caught("change_on_refusal", SurfaceModel { plant: .ChangeOnRefusal, ..xdg }, "step", "refusal"),
+        model_caught("duplicate_child", SurfaceModel { plant: .DuplicateChild, ..tree }, "state", "child-list"),
+        model_caught("keep_mapped", SurfaceModel { plant: .KeepMapped, ..xdg }, "state", "mapped-without-buffer"),
+        model_caught("cycle", SurfaceModel { plant: .Cycle, ..tree }, "state", "cycle"),
+        model_caught("stuck_cache", SurfaceModel { plant: .StuckCache, frames: false, ..tree }, "state", "stuck-cache"),
+    ])
+}
