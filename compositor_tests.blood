@@ -243,9 +243,9 @@ test "compositor: globals, bind events and sync reach a client as the protocol o
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig { output_scale: 2 }, mut poller)?
@@ -308,9 +308,9 @@ test "compositor: two clients are focused at once, share the clipboard, and leav
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -406,9 +406,9 @@ test "compositor: sub-surfaces and popups are placed, counted, moved and capture
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -518,9 +518,9 @@ test "compositor: pointer input aimed at a window reaches the topmost popup or s
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -722,9 +722,9 @@ test "compositor: clicks pass through what an input region leaves out, from the 
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -864,9 +864,9 @@ test "compositor: a held button keeps the pointer on its surface until every but
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -966,9 +966,9 @@ test "compositor: a buffer destroyed on screen stays capturable, and a hidden wi
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -1060,9 +1060,9 @@ test "compositor: pastes reach a client from the compositor and from another cli
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -1090,7 +1090,7 @@ test "compositor: pastes reach a client from the compositor and from another cli
             peer_turn(mut c, mut poller, mut seen)?
             if peer_drain(near, mut got)? { break }
         }
-        assert got.len() == data.len() && std.bytes.eq(got.view_of(), data)
+        assert got.len() == data.len() && std.bytes.eq(got, data)
         assert c.transfers.is_empty()
 
         // A reader that gives up ends its transfer.
@@ -1165,10 +1165,10 @@ test "compositor: frame callbacks fire at once for the first frame, then at most
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
         for interval in [16u32, 0] {
-            let path = dir.join("wl-$interval")?
+            let path = short_dir_join(dir, "wl-$interval")
             let poller = std.sys.Poll.open()?
             defer { std.sys.Poll.close(mut poller) ?? () }
             let c = Compositor.bind(path, CompositorConfig { frame_interval_ms: interval }, mut poller)?
@@ -1276,9 +1276,9 @@ test "compositor: a client's selection is read whole, and no descriptor of it st
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -1371,9 +1371,9 @@ test "compositor: text, modifiers and pointer input arrive as the client's versi
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -1438,9 +1438,9 @@ test "compositor: a violation ends only its client, names the object, and closes
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -1523,9 +1523,9 @@ test "compositor live: wayland-info lists every global and exits 0" {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("bwl-test-info")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "bwl-test-info")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
@@ -1588,9 +1588,9 @@ test "compositor live: foot maps, renders glyphs, echoes an injected key, and le
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-c")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("bwl-test-foot")?
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "bwl-test-foot")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let c = Compositor.bind(path, CompositorConfig {}, mut poller)?

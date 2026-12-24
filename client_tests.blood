@@ -216,10 +216,10 @@ priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: std.ffi.C
 }
 
 /// Connects a window to a scripted host of `globals`. Returns the host's end, the IDs, and the window.
-priv fn host_window(dir: std.r#test.TempDir, globals: [(str, u32)], keymap: std.ffi.CStr) -> (TestPeer, HostView, WindowUnderTest)
+priv fn host_window(dir: ShortTempDir, globals: [(str, u32)], keymap: std.ffi.CStr) -> (TestPeer, HostView, WindowUnderTest)
     needs { std.tasks.Tasks, std.sys.Unix, std.sys.Poll, std.sys.Net, ScmSys }
     fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, ClientError } {
-    let path = dir.join("host")?
+    let path = short_dir_join(dir, "host")
     let listener = std.sys.Unix.listen(path, 4)?
     defer std.sys.Net.close_quiet(move listener)
     let (p, view, joined) = scope {
@@ -252,9 +252,9 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
         std.sys.SystemStdio, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wl")?
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
         {
             let host = std.sys.Poll.open()?
             defer { std.sys.Poll.close(mut host) ?? () }
@@ -371,8 +371,8 @@ test "client: pings are answered, losing the keyboard is reported, every keymap 
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
         bwl.ScmSys, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
-        defer std.r#test.TempDir.close_quiet(move dir)
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
         let globals = [("wl_shm", 9u32), ("wl_output", 4), ("wl_seat", 99), ("xdg_wm_base", 99), ("wl_compositor", 99), ("wl_seat", 1)]
         let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-ping")?
         defer peer_close(mut p)
@@ -437,8 +437,8 @@ test "client: frames on an old compositor reuse their IDs, survive a full socket
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
         bwl.ScmSys, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
-        defer std.r#test.TempDir.close_quiet(move dir)
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
         let globals = [("wl_compositor", 3u32), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 4)]
         let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-old")?
         defer peer_close(mut p)
@@ -563,8 +563,8 @@ test "client: four outstanding frames keep distinct pixels and retire on resize 
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
         bwl.ScmSys, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-ring")?
-        defer std.r#test.TempDir.close_quiet(move dir)
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
         let globals = [("wl_compositor", 4u32), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 4)]
         let (p, view, t) = host_window(dir, globals, c"bwl-ring-keymap")?
         defer peer_close(mut p)
@@ -603,8 +603,8 @@ test "client: configures and close requests are reported, and an ended connectio
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
         bwl.ScmSys, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
-        defer std.r#test.TempDir.close_quiet(move dir)
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
         let globals = [("wl_compositor", 6u32), ("wl_shm", 2), ("xdg_wm_base", 6), ("wl_seat", 9)]
         let out: Vec<ClientEvent> = []
         {
@@ -641,8 +641,8 @@ test "client: configures and close requests are reported, and an ended connectio
             assert out.is_empty()
             assert (try t.window.present_rgba(PixelCanvas.new_solid(1, 1, 1, 1, 1, 255))) is .Err(.Io { .. })
         }
-        let again = std.r#test.TempDir.with_prefix("bwl-w")?
-        defer std.r#test.TempDir.close_quiet(move again)
+        let again = short_dir_open("w")?
+        defer short_dir_close(move again)
         let (p, _, t) = host_window(again, globals, c"bwl-client-keymap-end")?
         defer close_window(move t)
         drain_window(mut t)?
@@ -659,9 +659,9 @@ test "client: connecting fails with its cause and hangs up" {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
         bwl.ScmSys, std.tasks.PoolTasks
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl-w")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("host")?
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "host")
         match move (try open_window(path, ClientWindowConfig {})) {
             .Ok(t) => {
                 close_window(move t)

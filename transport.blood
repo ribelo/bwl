@@ -34,7 +34,8 @@ pub enum ScmSendStep {
 
 /// The socket operations a Wayland server makes. No operation waits.
 pub service SocketIo default SocketIo.Live {
-    /// A non-blocking listener bound to `path`. The caller removes `path` after closing it.
+    /// A non-blocking listener bound to `path`, which only the owner may connect to. The caller
+    /// removes `path` after closing it.
     fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError };
     /// The next pending connection, non-blocking, or `.None` when there is none.
     fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError };
@@ -51,7 +52,7 @@ pub service SocketIo default SocketIo.Live {
 /// Real `AF_UNIX` sockets.
 pub layer SocketIo.Live: SocketIo needs { std.sys.Unix, std.sys.Net, ScmSys } {
     fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } {
-        nonblocking_raw(move std.sys.Unix.listen(path, backlog)?)?
+        nonblocking_raw(move std.sys.Unix.listen_with_mode(path, backlog, 0o600u32)?)?
     }
     fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } {
         let l = std.os.from_raw(listener)
@@ -176,7 +177,7 @@ pub fn ConnBuf.rx_bytes_view(c: ConnBuf) -> [u8] {
 
 /// Every received descriptor not yet handed out, oldest first. They stay owned by `c`.
 pub fn ConnBuf.rx_fds_view(c: ConnBuf) -> [i32] {
-    c.rx_fds.view_of()[c.rx_fd_head..]
+    c.rx_fds[c.rx_fd_head..]
 }
 
 /// Drops `byte_count` bytes and hands the first `fd_count` descriptors to the caller, who read
@@ -235,9 +236,9 @@ pub fn ConnBuf.pending_tx_fds(c: ConnBuf) -> u64 {
 pub fn ConnBuf.flush(mut c: ConnBuf, fd: i32) needs { SocketIo } fails { std.sys.IoError } {
     while c.tx_head < c.tx_queue.len() {
         let step = {
-            let frame = c.tx_queue.view_of()[c.tx_head..c.tx_head + 1]
+            let frame = c.tx_queue[c.tx_head..c.tx_head + 1]
             let fd_count: u64 = if c.tx_fds_sent { 0 } else { frame[0].fds.len() }
-            SocketIo.send_scm(fd, frame[0].bytes.view_of()[c.tx_byte_off..], frame[0].fds.view_of()[..fd_count])?
+            SocketIo.send_scm(fd, frame[0].bytes[c.tx_byte_off..], frame[0].fds[..fd_count])?
         }
         match step {
             .WouldBlock => return

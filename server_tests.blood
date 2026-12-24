@@ -380,14 +380,14 @@ test "server: split frames reach the right client and a violation ends only its 
         // Client a's message arrives in two pieces with b's whole message in between.
         let msg_a = uint_msg(1, 1, 2)?
         let msg_b = uint_msg(1, 0, 3)?
-        deliver(io, mut poller, 10, msg_a.view_of()[..7], [30])?
+        deliver(io, mut poller, 10, msg_a[..7], [30])?
         deliver(io, mut poller, 11, msg_b, [])?
         s.step(mut poller, .Some(5), mut out)?
         assert out == [ServerEvent.MessageReady { client: b, header: WireHeader { object_id: 1, opcode: 0, size: 12 } }]
         assert s.next_message(a) is .None
 
         // An unconsumed message is reported again, without waiting.
-        deliver(io, mut poller, 10, msg_a.view_of()[7..], [])?
+        deliver(io, mut poller, 10, msg_a[7..], [])?
         s.step(mut poller, .None, mut out)?
         assert std.sys.test_poll_last_timeout(poller) == .Some(0)
         assert out.len() == 2
@@ -651,6 +651,42 @@ test "server: the caller's own poll tokens pass through" {
     }
 }
 
+/// A fresh private directory for sockets directly under `std.test.tmp_root`. Its name is a few bytes,
+/// where `std.test.TempDir` spends about 40, so a socket path inside the runner's own per-test root
+/// stays under the 107 bytes `sockaddr_un` holds.
+priv linear struct ShortTempDir {
+    priv path: str
+}
+
+/// Creates `<tmp_root>/<tag><n>` for the first `n` not taken, open to its owner only.
+priv fn short_dir_open(tag: str) -> ShortTempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.r#test.tmp_root()?
+    for n in 0..1000 {
+        let path = std.path.join(root, "$tag$n")
+        let made = try {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            true
+        } catch {
+            e => if e.kind is .Exists { false } else { fail e },
+        }
+        if made {
+            return ShortTempDir { path }
+        }
+    }
+    fail std.sys.io(std.sys.IoKind.Exists, root)
+}
+
+/// The path of the entry `name` in the directory.
+priv fn short_dir_join(d: ShortTempDir, name: str) -> str {
+    std.path.join(d.path, name)
+}
+
+/// Removes the directory and everything in it, and drops any failure.
+priv fn short_dir_close(move d: ShortTempDir) needs { std.sys.Fs } {
+    let ShortTempDir { path } = move d
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
 /// Steps `s` until `out` holds an event, for at most 5 seconds.
 priv fn step_live(mut s: Server, mut poller: std.sys.Poller, mut out: Vec<ServerEvent>)
     needs { std.sys.Poll, SocketIo } fails { std.sys.IoError } {
@@ -663,15 +699,32 @@ priv fn step_live(mut s: Server, mut poller: std.sys.Poller, mut out: Vec<Server
     fail std.sys.io(std.sys.IoKind.TimedOut, "server step")
 }
 
+test "server live: only the owner may connect to the bound socket" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("s")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wayland-0")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind(path, mut poller)?
+        defer s.close(mut poller)
+        let mode = std.sys.Fs.stat(path)?.mode
+        assert mode & 0o777 == 0o600
+    }
+}
+
 @timeout(ms: 20000)
 test "server live: real clients exchange frames and a sealed memfd, and errors end one client" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("bwl")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("wayland-0")?
+        let dir = short_dir_open("s")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wayland-0")
         let poller = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poller) ?? () }
         let s = Server.bind(path, mut poller)?
@@ -693,11 +746,11 @@ test "server live: real clients exchange frames and a sealed memfd, and errors e
         {
             let memfd = memfd_from_bytes(c"bwl-live", payload, true)?
             defer std.os.close_quiet(move memfd)
-            assert scm_send_raw(ca.borrow().raw_fd(), msg.view_of()[..1], [memfd.borrow().raw_fd()])? == 1
+            assert scm_send_raw(ca.borrow().raw_fd(), msg[..1], [memfd.borrow().raw_fd()])? == 1
         }
         s.step(mut poller, .Some(1_000_000_000), mut out)?
         assert out.is_empty() && s.next_message(a) is .None
-        std.sys.Net.send(ca, msg.view_of()[1..])?
+        std.sys.Net.send(ca, msg[1..])?
         step_live(mut s, mut poller, mut out)?
         assert out == [ServerEvent.MessageReady { client: a, header: WireHeader { object_id: 6, opcode: 0, size: 12 } }]
 

@@ -4,18 +4,18 @@ Pure-Blood Wayland protocol and compositor library (`namespace bwl`), replacing 
 
 ## Dev environment & verification
 
-Enter the Nix devShell (provides `blood 0.0.19`, `clang`, `wayland.xml`, `wayland-protocols`, `wlr-protocols`, `wayland-info`):
+Enter the Nix devShell (provides `blood-nightly` from `sakompella/blood.nix`, `clang`, `wayland.xml`, `wayland-protocols`, `wlr-protocols`, `wayland-info`):
 
 ```sh
 nix develop --accept-flake-config -c blood test
 nix develop --accept-flake-config -c blood check
-nix develop --accept-flake-config -c blood lint
+nix develop --accept-flake-config -c bash -lc 'blood lint *.blood'
 ```
 
-Run memory-scrubbed tests before finishing a milestone:
+Run memory-scrubbed native tests before finishing a milestone:
 
 ```sh
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test --engine native
 ```
 
 ## Architecture rules

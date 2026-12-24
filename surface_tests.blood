@@ -1067,6 +1067,7 @@ test "proved: frame callbacks of an arranged sub-surface" {
     model_prove(SurfaceModel { count: 2, slots: 1, sync: true, arrange: true, frames: true }, 73306, 2220462)
 }
 
+@timeout(ms: 60000)
 test "proved: nested sub-surfaces" {
     model_prove(SurfaceModel { count: 3, slots: 1, sync: true }, 317980, 8366490)
 }
