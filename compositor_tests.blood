@@ -202,6 +202,40 @@ priv fn peer_draw(p: TestPeer, surface: u32, buffer: u32) needs { ScmSys } fails
     }?
 }
 
+/// Binds the global called `name` in `version` as `id`.
+priv fn peer_bind(p: TestPeer, name: u32, version: u32, id: u32) needs { ScmSys } fails { std.os.Errno, std.NotFound } {
+    let .Some(global) = global_at(name) else { fail std.NotFound {} }
+    let new = UntypedNewId { interface: global.0.clone(), version, id }
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_registry_bind(mut w, PEER_REGISTRY, name, new) }?
+}
+
+/// The states in the newest configure of `toplevel`.
+priv fn peer_states(p: TestPeer, toplevel: u32) -> Vec<u32> fails { WireError, std.NotFound } {
+    let configure = bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE
+    let count = peer_arg(p, toplevel, configure, 2)?.to_u64() / 4
+    let states: Vec<u32> = []
+    for i in 0..count { states.push(peer_arg(p, toplevel, configure, 3 + i)?) }
+    states
+}
+
+/// Creates pool `id` of the pixels `words` and buffer `id + 1` as `width` by `height` of them.
+priv fn peer_picture(p: TestPeer, id: u32, width: i32, height: i32, words: [u32]) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    let memfd = memfd_from_bytes(c"bwl-comp-picture", shm_words(words), false)?
+    defer std.sys.Net.close_quiet(move memfd)
+    let raw = memfd.borrow().raw_fd()
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_shm_create_pool(mut w, PEER_SHM, id, raw, width * height * 4)?
+            bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, id, id + 1, 0, width, height, width * 4, 1)?
+        }
+    }?
+}
+
+/// The events of `objects` in the log, in order, as object and opcode.
+priv fn peer_sequence(p: TestPeer, objects: Vec<u32>) -> Vec<(u32, u16)> {
+    [(e.obj, e.opcode) for e in p.log if objects.contains(e.obj)]
+}
+
 /// The surfaces reported mapped, in order.
 priv fn mapped_in(seen: Vec<CompositorEvent>) -> Vec<SurfaceId> {
     let out: Vec<SurfaceId> = []
@@ -272,7 +306,8 @@ test "compositor: globals, bind events and sync reach a client as the protocol o
         }
         assert names == [
             "wl_compositor:6", "wl_subcompositor:1", "wl_shm:1", "xdg_wm_base:6", "wl_seat:9",
-            "wl_data_device_manager:3", "wl_output:4", "zwp_text_input_manager_v3:1",
+            "wl_data_device_manager:3", "wl_output:4", "zwp_text_input_manager_v3:1", "wp_viewporter:1",
+            "zxdg_decoration_manager_v1:1",
         ]
         assert peer_count(p, PEER_SHM, bwl.proto.wayland.WL_SHM_EVT_FORMAT) == 2
         assert peer_arg(p, PEER_SEAT, bwl.proto.wayland.WL_SEAT_EVT_CAPABILITIES, 0)? == 3
@@ -332,10 +367,10 @@ test "compositor: two clients are focused at once, share the clipboard, and leav
         peer_read(mut a)?
         peer_read(mut b)?
 
-        // width, height, then the one state: activated.
+        // width, height, then the states: activated, and tiled on all four sides.
         let configure = bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE
         assert peer_arg(a, win_a.toplevel, configure, 0)? == 1280 && peer_arg(a, win_a.toplevel, configure, 1)? == 800
-        assert peer_arg(a, win_a.toplevel, configure, 2)? == 4
+        assert peer_states(a, win_a.toplevel)? == [bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED, 5, 6, 7, 8]
         assert peer_arg(a, win_a.toplevel, configure, 3)? == bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED
         assert mapped_in(seen).is_empty()
 
@@ -1429,6 +1464,520 @@ test "compositor: text, modifiers and pointer input arrive as the client's versi
         }
         assert peer_count(p, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_FRAME) == 4
         assert peer_count(p, 81, bwl.proto.wayland.WL_POINTER_EVT_FRAME) == 0
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: a wheel names its source from version 5 on and its 120ths from version 8 on" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        for version in [4u32, 5, 7, 8] {
+            peer_bind(p, 5, version, 80 + version)?
+            peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_get_pointer(mut w, 80 + version, 90 + version) }?
+        }
+        let win = peer_toplevel(p, 20, "wheel")?
+        peer_buffer(p, c"bwl-comp-wheel", 30, 8, 8, 0xffffffff)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        c.inject_pointer_move(window, 1, Fixed.from_int(3), Fixed.from_int(4))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        p.log.clear()
+        c.inject_pointer_scroll(window, 7, Fixed.from_int(30), Fixed.from_int(-15), Fixed.from_int(3), Fixed.from_int(4))?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        let source = bwl.proto.wayland.WL_POINTER_EVT_AXIS_SOURCE
+        let (axis, value120) = (bwl.proto.wayland.WL_POINTER_EVT_AXIS, bwl.proto.wayland.WL_POINTER_EVT_AXIS_VALUE120)
+        let frame = bwl.proto.wayland.WL_POINTER_EVT_FRAME
+        for pointer in [PEER_POINTER, 98u32] {
+            assert peer_sequence(p, [pointer]) == [
+                (pointer, source), (pointer, axis), (pointer, value120), (pointer, axis), (pointer, value120), (pointer, frame),
+            ]
+            assert peer_arg(p, pointer, source, 0)? == bwl.proto.wayland.WL_POINTER_AXIS_SOURCE_WHEEL
+            // The horizontal axis comes last: two detents.
+            assert peer_arg(p, pointer, value120, 0)? == 1 && peer_arg(p, pointer, value120, 1)? == 240
+        }
+        for pointer in [95u32, 97] {
+            assert peer_sequence(p, [pointer]) == [(pointer, source), (pointer, axis), (pointer, axis), (pointer, frame)]
+        }
+        assert peer_sequence(p, [94]) == [(94u32, axis), (94, axis)]
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: decorations are always the compositor's, with a configure after each answer" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        peer_bind(p, DECORATION_GLOBAL, 1, 15)?
+        // Asked for before the first commit, the answer comes with the initial configure, once.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 21, 20)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, 21, 22)?
+                bwl.proto.xdg_decoration_v1.encode_zxdg_decoration_manager_v1_get_toplevel_decoration(mut w, 15, 40, 22)?
+                bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_set_mode(mut w, 40, 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert peer_sequence(p, [21, 22, 40]).is_empty()
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        let decorated = (40u32, bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_EVT_CONFIGURE)
+        let sized_to = (22u32, bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE)
+        let done = (21u32, bwl.proto.xdg_shell.XDG_SURFACE_EVT_CONFIGURE)
+        assert peer_sequence(p, [21, 22, 40]) == [(22, bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_WM_CAPABILITIES), decorated, sized_to, done]
+        let server_side = bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+        assert peer_arg(p, 40, decorated.1, 0)? == server_side
+        assert peer_states(p, 22)? == [bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED, 5, 6, 7, 8]
+
+        // Later, each request is answered at once, whatever it asks for.
+        let requests: Vec<Option<u32>> = [.Some(1), .Some(2), .None]
+        for mode in requests {
+            p.log.clear()
+            peer_send(p) { mut w =>
+                match mode {
+                    .Some(m) => try bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_set_mode(mut w, 40, m)
+                    .None => try bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_unset_mode(mut w, 40)
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            peer_read(mut p)?
+            assert peer_sequence(p, [21, 22, 40]) == [decorated, sized_to, done]
+            assert peer_arg(p, 40, decorated.1, 0)? == server_side
+        }
+        // So is an object made after the initial configure, and a second one after the first is gone.
+        peer_send(p) { mut w => try bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_destroy(mut w, 40) }?
+        p.log.clear()
+        peer_send(p) { mut w => try bwl.proto.xdg_decoration_v1.encode_zxdg_decoration_manager_v1_get_toplevel_decoration(mut w, 15, 41, 22) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert peer_sequence(p, [21, 22, 41]) == [(41u32, decorated.1), sized_to, done]
+        peer_buffer(p, c"bwl-comp-deco", 30, 4, 4, 0xffffffff)?
+        peer_show(p, 20, 21, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert mapped_in(seen).len() == 1
+
+        // The decoration goes first, then the toplevel, and nothing remains.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_destroy(mut w, 41)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, 21, 23)?
+                bwl.proto.xdg_decoration_v1.encode_zxdg_decoration_manager_v1_get_toplevel_decoration(mut w, 15, 42, 23)?
+                bwl.proto.xdg_decoration_v1.encode_zxdg_decoration_manager_v1_destroy(mut w, 15)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+
+        for case in 0..3u32 {
+            let bad = peer_connect(path)?
+            defer peer_close(mut bad)
+            peer_bind_all(bad)?
+            peer_bind(bad, DECORATION_GLOBAL, 1, 15)?
+            let win = peer_toplevel(bad, 20, "bad")?
+            peer_send(bad) { mut w =>
+                try {
+                    bwl.proto.xdg_decoration_v1.encode_zxdg_decoration_manager_v1_get_toplevel_decoration(mut w, 15, 40, win.toplevel)?
+                    match case {
+                        0 => bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, win.toplevel)?
+                        1 => bwl.proto.xdg_decoration_v1.encode_zxdg_decoration_manager_v1_get_toplevel_decoration(mut w, 15, 41, win.toplevel)?
+                        _ => bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_set_mode(mut w, 40, 3)?
+                    }
+                }
+            }?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert !peer_read(mut bad)?
+            match case {
+                0 => assert_peer_error(bad, 40, bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED)?
+                1 => assert_peer_error(bad, 41, bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED)?
+                _ => assert_peer_error(bad, 40, bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_INVALID_MODE)?
+            }
+        }
+        assert c.server.client_count() == 1
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: decorations and tiled states can be turned off, and old clients never see the states" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+
+        for tiled in [true, false] {
+            let own = short_dir_join(dir, "wl-$tiled")
+            let c = Compositor.bind(own, CompositorConfig { advertise_ssd: false, tiled_states: tiled }, mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let seen: Vec<CompositorEvent> = []
+            let p = peer_connect(own)?
+            defer peer_close(mut p)
+            peer_bind_all(p)?
+            // The same requests through an xdg_wm_base of version 1.
+            peer_bind(p, 4, 1, 16)?
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 50)?
+                    bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, 16, 51, 50)?
+                    bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, 51, 52)?
+                    bwl.proto.wayland.encode_wl_surface_commit(mut w, 50)?
+                }
+            }?
+            let win = peer_toplevel(p, 20, "plain")?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            assert peer_count(p, PEER_REGISTRY, bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL) == GLOBAL_COUNT.to_u64() - 1
+            let active = bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED
+            assert peer_states(p, 52)? == [active]
+            assert peer_states(p, win.toplevel)? == (if tiled { [active, 5, 6, 7, 8] } else { [active] })
+            // What is not advertised cannot be bound.
+            peer_bind(p, DECORATION_GLOBAL, 1, 15)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert !peer_read(mut p)?
+            assert_peer_error(p, PEER_REGISTRY, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: windows are asked to close and to change size" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        // Resized before its first commit, a window gets the size with the initial configure, and only then.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 21, 20)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, 21, 22)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        c.resize_window(window, 300, 200)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        let (configure, close) = (bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE, bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_CLOSE)
+        assert peer_count(p, 22, configure) == 0
+        peer_commit(p, 20)?
+        peer_buffer(p, c"bwl-comp-size", 30, 300, 200, 0xffffffff)?
+        peer_buffer(p, c"bwl-comp-size", 32, 640, 360, 0xffffffff)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert peer_count(p, 22, configure) == 1
+        assert peer_arg(p, 22, configure, 0)? == 300 && peer_arg(p, 22, configure, 1)? == 200
+        peer_show(p, 20, 21, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+
+        p.log.clear()
+        c.resize_window(window, 640, 360)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        assert peer_sequence(p, [21, 22]) == [(22, configure), (21, bwl.proto.xdg_shell.XDG_SURFACE_EVT_CONFIGURE)]
+        assert peer_arg(p, 22, configure, 0)? == 640 && peer_arg(p, 22, configure, 1)? == 360
+        // The window has the new size once the client draws it.
+        assert c.windows()[0].width == 300
+        peer_show(p, 20, 21, 33)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].width == 640 && c.windows()[0].height == 360
+
+        let sizes: Vec<(u32, u32)> = [(0, 5), (5, 0), (std.u32.MAX, 5), (5, 0x8000_0000)]
+        for size in sizes {
+            assert (try c.resize_window(window, size.0, size.1)) is .Err(.InvalidInput(_))
+        }
+        p.log.clear()
+        c.close_window(window)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_sequence(p, [21, 22]) == [(22u32, close)]
+        assert c.windows()[0].mapped
+
+        // Only live toplevels can be asked.
+        peer_subsurface(p, 50, 20, 0, 0)?
+        peer_send(p) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, 22) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        for raw in c.recs.keys() {
+            assert (try c.close_window(SurfaceId { raw })) is .Err(.WindowNotFound(_))
+        }
+        assert (try c.close_window(window)) is .Err(.WindowNotFound(_))
+        assert (try c.resize_window(window, 5, 5)) is .Err(.WindowNotFound(_))
+    }
+}
+
+/// Sets the whole source rectangle `(x, y, width, height)` of `viewport`.
+priv fn peer_source(p: TestPeer, viewport: u32, x: i32, y: i32, width: i32, height: i32) needs { ScmSys } fails { std.os.Errno } {
+    let r = [Fixed.from_int(x), Fixed.from_int(y), Fixed.from_int(width), Fixed.from_int(height)]
+    peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewport_set_source(mut w, viewport, r[0], r[1], r[2], r[3]) }?
+}
+
+priv fn peer_destination(p: TestPeer, viewport: u32, width: i32, height: i32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewport_set_destination(mut w, viewport, width, height) }?
+}
+
+@timeout(ms: 20000)
+test "compositor: viewports and scales size, capture and aim at each surface on its own" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        peer_bind(p, 9, 1, 15)?
+        let win = peer_toplevel(p, 20, "view")?
+        peer_picture(p, 30, 4, 2, [1, 2, 3, 4, 5, 6, 7, 8])?
+        peer_picture(p, 32, 1, 1, [9])?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 40, win.surface) }?
+        // Both halves of one commit count, in either order.
+        peer_source(p, 40, 1, 0, 2, 2)?
+        peer_destination(p, 40, 4, 2)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        assert (c.windows()[0].width, c.windows()[0].height) == (4, 2)
+        assert numbers(c.capture_window(window, true)?.canvas) == [2, 2, 3, 3, 6, 6, 7, 7]
+
+        // Without the destination the crop is the size; nothing changes before the commit.
+        let before = c.windows()[0].damage_seq
+        peer_destination(p, 40, -1, -1)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].width == 4
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert (c.windows()[0].width, c.windows()[0].damage_seq) == (2, before + 1)
+        assert numbers(c.capture_window(window, true)?.canvas) == [2, 3, 6, 7]
+        // Without the source the whole buffer shows.
+        peer_source(p, 40, -1, -1, -1, -1)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert numbers(c.capture_window(window, true)?.canvas) == [1, 2, 3, 4, 5, 6, 7, 8]
+
+        // A window of scale 2 with a child of scale 1, whose viewport enlarges it: each keeps its own.
+        peer_subsurface(p, 50, win.surface, 1, 0)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 41, 50)?
+                bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, win.surface, 2)?
+            }
+        }?
+        peer_destination(p, 41, 2, 3)?
+        peer_draw(p, 50, 33)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].width == 4 && c.windows()[0].subsurface_count == 0
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert (c.windows()[0].width, c.windows()[0].height) == (2, 1)
+        assert c.window_bounds(window, true)? == WindowBounds { origin_x: 0, origin_y: 0, width: 3, height: 3 }
+        // The child covers the 8 of the window.
+        assert numbers(c.capture_window(window, true)?.canvas) == [6, 9, 9, 0, 9, 9, 0, 9, 9]
+        assert_click(mut c, mut poller, mut p, window, (2, 2), (50, 1, 2))?
+        assert_click(mut c, mut poller, mut p, window, (0, 0), (20, 0, 0))?
+        assert_click(mut c, mut poller, mut p, window, (1, 3), (20, 1, 3))?
+
+        // A viewport is the wl_surface's, so it outlives the role, and its end takes effect with a commit.
+        peer_destination(p, 40, 5, 6)?
+        peer_commit(p, win.surface)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_subsurface_destroy(mut w, 51)?
+                bwl.proto.wayland.encode_wl_surface_destroy(mut w, 50)?
+                bwl.proto.viewporter.encode_wp_viewport_destroy(mut w, 41)?
+                bwl.proto.xdg_shell.encode_xdg_toplevel_destroy(mut w, win.toplevel)?
+                bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, win.xdg)?
+                bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, 61, win.surface)?
+                bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, 61, 62)?
+            }
+        }?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, win.surface, 61, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert (c.windows()[0].width, c.windows()[0].height) == (5, 6)
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.viewporter.encode_wp_viewport_destroy(mut w, 40)?
+                bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 42, win.surface)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].width == 5
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert (c.windows()[0].width, c.windows()[0].height) == (2, 1)
+        assert peer_read(mut p)?
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: an invalid viewport ends its client with the protocol's error" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let (bad_value, bad_size) = (bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_VALUE, bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_SIZE)
+        let outside = bwl.proto.viewporter.WP_VIEWPORT_ERROR_OUT_OF_BUFFER
+        let half = Fixed { raw: 128 }
+        let one = Fixed.from_int(1)
+        for case in 0..13u32 {
+            let p = peer_connect(path)?
+            defer peer_close(mut p)
+            peer_bind_all(p)?
+            peer_bind(p, 9, 1, 15)?
+            // Buffers of 4 by 4 and 2 by 2.
+            peer_buffer(p, c"bwl-comp-badview", 30, 4, 4, 0xffffffff)?
+            peer_buffer(p, c"bwl-comp-badview", 32, 2, 2, 0xffffffff)?
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                    bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 40, 20)?
+                }
+            }?
+            // All of the large buffer is a valid source, and so is a fractional part with a destination.
+            peer_source(p, 40, 0, 0, 4, 4)?
+            peer_draw(p, 20, 31)?
+            peer_destination(p, 40, 3, 3)?
+            peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewport_set_source(mut w, 40, half, half, half, half) }?
+            peer_commit(p, 20)?
+            peer_source(p, 40, 0, 0, 4, 4)?
+            peer_destination(p, 40, -1, -1)?
+            peer_commit(p, 20)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)?
+            assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+
+            match case {
+                0 => peer_source(p, 40, -1, 0, 1, 1)?
+                1 => peer_source(p, 40, 0, 0, 0, 1)?
+                2 => peer_source(p, 40, -1, -1, -1, 1)?
+                3 => peer_destination(p, 40, 0, 5)?
+                4 => peer_destination(p, 40, -1, 5)?
+                5 => peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewport_set_source(mut w, 40, half, half, half, one) }?
+                6 => peer_source(p, 40, 1, 0, 4, 4)?
+                // The buffer or the scale changes below a source that was valid.
+                7 => peer_draw(p, 20, 33)?
+                8 => peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, 20, 2) }?
+                9 => peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 41, 20) }?
+                10 => peer_send(p) { mut w =>
+                    try {
+                        bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                        bwl.proto.viewporter.encode_wp_viewport_set_destination(mut w, 40, 1, 1)?
+                    }
+                }?
+                // The largest numbers there are.
+                11 => peer_send(p) { mut w =>
+                    try {
+                        let most = Fixed { raw: std.i32.MAX }
+                        bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, 20, std.i32.MAX)?
+                        bwl.proto.viewporter.encode_wp_viewport_set_source(mut w, 40, most, most, most, most)?
+                        bwl.proto.viewporter.encode_wp_viewport_set_destination(mut w, 40, std.i32.MAX, std.i32.MAX)?
+                    }
+                }?
+                // None: without a buffer nothing is out of it, and a dead surface leaves a viewport to destroy.
+                _ => peer_send(p) { mut w =>
+                    try {
+                        bwl.proto.viewporter.encode_wp_viewport_set_source(mut w, 40, one, one, Fixed.from_int(99), half)?
+                        bwl.proto.wayland.encode_wl_surface_attach(mut w, 20, .None, 0, 0)?
+                        bwl.proto.wayland.encode_wl_surface_commit(mut w, 20)?
+                        bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                        bwl.proto.viewporter.encode_wp_viewport_destroy(mut w, 40)?
+                        bwl.proto.viewporter.encode_wp_viewporter_destroy(mut w, 15)?
+                    }
+                }?
+            }
+            // What only the commit can tell is refused with it, not before.
+            if case is 5 | 6 | 8 | 11 {
+                peer_turn(mut c, mut poller, mut seen)?
+                assert peer_read(mut p)?
+                peer_commit(p, 20)?
+            }
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? == (case == 12)
+            match case {
+                0 | 1 | 2 | 3 | 4 => assert_peer_error(p, 40, bad_value)?
+                5 => assert_peer_error(p, 40, bad_size)?
+                6 | 7 | 8 | 11 => assert_peer_error(p, 40, outside)?
+                9 => assert_peer_error(p, 15, bwl.proto.viewporter.WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS)?
+                10 => assert_peer_error(p, 40, bwl.proto.viewporter.WP_VIEWPORT_ERROR_NO_SURFACE)?
+                _ => {
+                    assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+                }
+            }
+        }
     }
 }
 

@@ -22,6 +22,12 @@ pub struct CompositorConfig {
     /// Minimum milliseconds between synthetic `wl_surface.frame` callbacks per surface (`16` ≈ 60 Hz;
     /// `0` fires immediately on every commit).
     pub frame_interval_ms: u32 = 16
+    /// Advertise `zxdg_decoration_manager_v1` and negotiate server-side decorations (borderless in
+    /// headless mode) so clients like Qt6/Chrome omit redundant titlebars and shadows.
+    pub advertise_ssd: bool = true
+    /// Include `TILED_LEFT|TILED_RIGHT|TILED_TOP|TILED_BOTTOM` states on `xdg_toplevel.configure`
+    /// (for v2+ clients) so toolkits like GTK4 drop outer CSD drop-shadow margins.
+    pub tiled_states: bool = true
 }
 
 /// Snapshot of a mapped or tracked toplevel window managed by `Compositor`.

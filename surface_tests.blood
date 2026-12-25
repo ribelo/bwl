@@ -413,6 +413,105 @@ test "extreme offsets and deep trees do not trap" {
     assert layers[2000].x == std.i32.MAX && layers[2000].y == std.i32.MIN
 }
 
+priv fn test_source(x: i32, y: i32, width: i32, height: i32) -> ViewportState {
+    ViewportState {
+        has_source: true, src_x: Fixed.from_int(x), src_y: Fixed.from_int(y), src_w: Fixed.from_int(width), src_h: Fixed.from_int(height),
+    }
+}
+
+/// The committed scale and viewport of a live surface.
+priv fn test_scaling(t: SurfaceTable, id: SurfaceId) -> Option<(i32, ViewportState)> {
+    match t.get_view(id) {
+        .Some(s) => .Some((s.buffer_scale, s.viewport))
+        .None => .None
+    }
+}
+
+test "a surface is as large as its destination, else its source, else its scaled buffer" {
+    let plain = SurfaceState { id: SurfaceId { raw: 1 }, client_id: TEST_CLIENT, wl_surface_obj: 1 }
+    assert surface_extent(plain, 101, 50) == SurfaceExtent { width: 101, height: 50 }
+    let scaled = SurfaceState { buffer_scale: 2, ..plain.clone() }
+    assert surface_extent(scaled, 101, 50) == SurfaceExtent { width: 50, height: 25 }
+    let cropped = SurfaceState { viewport: test_source(1, 2, 30, 20), ..scaled.clone() }
+    assert surface_extent(cropped, 101, 50) == SurfaceExtent { width: 30, height: 20 }
+    let both = SurfaceState { viewport: ViewportState { has_dest: true, dst_w: 7, dst_h: 9, ..cropped.viewport }, ..scaled.clone() }
+    assert surface_extent(both, 101, 50) == SurfaceExtent { width: 7, height: 9 }
+
+    verify.property(seed: 43, trials: 500) { mut t =>
+        let (w, h) = (1 + t.pick(5000).to_u32(), 1 + t.pick(5000).to_u32())
+        let scale = 1 + t.pick(4).to_i32()
+        let source = test_source(0, 0, 1 + t.pick(900).to_i32(), 1 + t.pick(900).to_i32())
+        let viewport = ViewportState {
+            has_source: t.pick(2) == 0, has_dest: t.pick(2) == 0, dst_w: 1 + t.pick(900).to_i32(), dst_h: 1 + t.pick(900).to_i32(), ..source
+        }
+        let got = content_extent(scale, viewport, w, h)
+        if viewport.has_dest {
+            (got.width.to_i32(), got.height.to_i32()) == (viewport.dst_w, viewport.dst_h)
+        } else if viewport.has_source {
+            (got.width.to_i32(), got.height.to_i32()) == (viewport.src_w.to_int(), viewport.src_h.to_int())
+        } else {
+            // The largest size whose pixels the buffer has.
+            let s = scale.to_u32()
+            got.width * s <= w && (got.width + 1) * s > w && got.height * s <= h && (got.height + 1) * s > h
+        }
+    }
+    // No state traps, not even one that set_viewport refuses.
+    let wild = ViewportState { has_dest: true, dst_w: std.i32.MIN, dst_h: -1, ..ViewportState {} }
+    assert content_extent(std.i32.MIN, wild, std.u32.MAX, 0) == SurfaceExtent { width: 0, height: 0 }
+    assert content_extent(std.i32.MIN, ViewportState {}, std.u32.MAX, 0) == SurfaceExtent { width: std.u32.MAX, height: 0 }
+}
+
+test "scale and viewport take effect with the commit, and synchronized ones with the parent's" {
+    let t = SurfaceTable.new()
+    let root = test_mapped_toplevel(mut t, 1)?
+    let child = test_child(mut t, root)?
+    let _ = test_draw(mut t, child, 2)?
+    let _ = t.commit(root)?
+    let unset = ViewportState {}
+    assert test_error(try t.set_buffer_scale(child, 0)) == .Some(.InvalidGeometry)
+    assert test_error(try t.set_buffer_scale(child, -1)) == .Some(.InvalidGeometry)
+    assert test_error(try t.set_viewport(child, ViewportState { has_dest: true, dst_w: 0, dst_h: 5, ..unset })) == .Some(.InvalidGeometry)
+    assert test_error(try t.set_viewport(child, test_source(-1, 0, 5, 5))) == .Some(.InvalidGeometry)
+    assert test_error(try t.set_viewport(child, test_source(0, 0, 5, 0))) == .Some(.InvalidGeometry)
+    assert test_error(try t.set_viewport(SurfaceId { raw: 99 }, unset)) == .Some(.NotFound)
+
+    let source = test_source(1, 1, 4, 4)
+    let both = ViewportState { has_dest: true, dst_w: 8, dst_h: 6, ..source }
+    t.set_buffer_scale(child, 2)?
+    t.set_viewport(child, source)?
+    assert test_scaling(t, child) == .Some((1, unset))
+    let _ = t.commit(child)?
+    // The first half waits in the cached commit, and the second is added to it.
+    assert t.get_view(child) is .Some(s) && surface_latest_viewport(s) == source
+    t.set_viewport(child, both)?
+    let _ = t.commit(child)?
+    let _ = t.commit(child)?
+    assert test_scaling(t, child) == .Some((1, unset))
+    assert t.get_view(child) is .Some(s) && surface_next_content(s) == .Some((BufferRef { raw: 2 }, 2, both))
+    let before = test_seq(t, child)
+    let shown = t.commit(root)?
+    // The same buffer looks different now.
+    assert shown.damaged && test_seq(t, child) == before + 1
+    assert test_scaling(t, child) == .Some((2, both))
+    let layers = t.collect_window_layers(root)
+    assert layers == [
+        RenderLayer { surface: root, buffer: BufferRef { raw: 1 }, x: 0, y: 0 },
+        RenderLayer { surface: child, buffer: BufferRef { raw: 2 }, x: 0, y: 0, scale: 2, viewport: both },
+    ]
+
+    // Removing the viewport is a change like any other, and setting the same values again is none.
+    t.set_viewport(child, unset)?
+    let _ = t.commit(child)?
+    assert t.commit(root)?.damaged && test_scaling(t, child) == .Some((2, unset))
+    t.set_viewport(child, unset)?
+    t.set_buffer_scale(child, 2)?
+    let _ = t.commit(child)?
+    assert !t.commit(root)?.damaged
+    // The root is not synchronized.
+    t.set_buffer_scale(root, 3)?
+    assert t.commit(root)?.damaged && test_scaling(t, root) == .Some((3, unset))
+}
+
 priv fn test_op(add: bool, x: i32, y: i32, width: i32, height: i32) -> RegionOp {
     RegionOp { add, rect: test_rect(x, y, width, height) }
 }

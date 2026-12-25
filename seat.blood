@@ -44,6 +44,10 @@ pub enum SeatAction {
     PointerMotion { client_id: u64, pointer_obj: u32, time_ms: u32, sx: Fixed, sy: Fixed }
     PointerButton { client_id: u64, pointer_obj: u32, serial: u32, time_ms: u32, button: u32, state: u32 }
     PointerAxis { client_id: u64, pointer_obj: u32, time_ms: u32, axis: u32, value: Fixed }
+    /// `wl_pointer.axis_source` (v5+): `0` = wheel, `1` = finger, `2` = continuous, `3` = wheel_tilt.
+    PointerAxisSource { client_id: u64, pointer_obj: u32, source: u32 }
+    /// `wl_pointer.axis_value120` (v8+): high-resolution wheel angle (`120` = one discrete detent).
+    PointerAxisValue120 { client_id: u64, pointer_obj: u32, axis: u32, value120: i32 }
     /// `wl_pointer.frame`, which exists since version 5: skip it for an older object.
     PointerFrame { client_id: u64, pointer_obj: u32 }
     TextInputEnter { client_id: u64, text_input_obj: u32, surface_obj: u32 }
@@ -359,20 +363,39 @@ pub fn SeatState.send_pointer_button(mut s: SeatState, client_id: u64, surface_i
     }
 }
 
-/// Scrolls by `(dx, dy)` at `(sx, sy)` of a surface, moving the pointer there first.
+/// What one detent of a wheel scrolls, in `wl_pointer.axis` units.
+priv const WHEEL_DETENT: i64 = 15
+
+/// `value` in 120ths of a wheel detent, rounded to the nearest, but never to 0 unless `value` is 0.
+priv fn wheel_value120(value: Fixed) -> i32 {
+    let (scaled, unit) = (value.raw.to_i64() * 120, WHEEL_DETENT * 256)
+    let half = if scaled < 0 { -unit / 2 } else { unit / 2 }
+    let rounded = (scaled + half) / unit
+    if rounded == 0 && scaled != 0 {
+        return if scaled < 0 { -1 } else { 1 }
+    }
+    rounded.to_i32()
+}
+
+/// Pushes the events of one wheel axis, unless it does not move.
+priv fn push_wheel_axis(client_id: u64, pointer_obj: u32, time_ms: u32, axis: u32, value: Fixed, mut out: Vec<SeatAction>) {
+    if value.raw != 0 {
+        out.push(.PointerAxis { client_id, pointer_obj, time_ms, axis, value })
+        out.push(.PointerAxisValue120 { client_id, pointer_obj, axis, value120: wheel_value120(value) })
+    }
+}
+
+/// Scrolls by `(dx, dy)` at `(sx, sy)` of a surface as a wheel does, moving the pointer there first.
 pub fn SeatState.send_pointer_scroll(mut s: SeatState, client_id: u64, surface_id: u64, surface_obj: u32, time_ms: u32, dx: Fixed, dy: Fixed, sx: Fixed, sy: Fixed, mut out: Vec<SeatAction>) {
     s.place_pointer(PointerFocus { client_id, surface_id, surface_obj, sx, sy }, time_ms, mut out)
     for p in s.pointers {
         if p.client_id == client_id {
             let pointer_obj = p.obj
-            if dy.raw != 0 {
-                let axis = bwl.proto.wayland.WL_POINTER_AXIS_VERTICAL_SCROLL
-                out.push(.PointerAxis { client_id, pointer_obj, time_ms, axis, value: dy })
+            if dx.raw != 0 || dy.raw != 0 {
+                out.push(.PointerAxisSource { client_id, pointer_obj, source: bwl.proto.wayland.WL_POINTER_AXIS_SOURCE_WHEEL })
             }
-            if dx.raw != 0 {
-                let axis = bwl.proto.wayland.WL_POINTER_AXIS_HORIZONTAL_SCROLL
-                out.push(.PointerAxis { client_id, pointer_obj, time_ms, axis, value: dx })
-            }
+            push_wheel_axis(client_id, pointer_obj, time_ms, bwl.proto.wayland.WL_POINTER_AXIS_VERTICAL_SCROLL, dy, mut out)
+            push_wheel_axis(client_id, pointer_obj, time_ms, bwl.proto.wayland.WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx, mut out)
             out.push(.PointerFrame { client_id, pointer_obj })
         }
     }
@@ -637,29 +660,59 @@ priv fn SeatState.cancel_source(mut s: SeatState, mut out: Vec<SeatAction>) {
 }
 
 /// The evdev keycode `wl_keyboard.key` carries for a key name (case-sensitive; letters are lower
-/// case). `Ctrl`, `Shift`, `Alt` and `Super` name the left key.
+/// case). `Ctrl`, `Shift`, `Alt` and `Super` name the left key. A punctuation key answers to its unshifted
+/// character and to its XKB name.
 pub fn evdev_key_from_name(name: str) -> Option<u32> {
     match name {
-        "Escape" => .Some(1)
-        "BackSpace" => .Some(14)
+        "Escape" | "Esc" => .Some(1)
+        "BackSpace" | "Backspace" => .Some(14)
         "Tab" => .Some(15)
-        "Return" => .Some(28)
-        "Ctrl" => .Some(29)
-        "Shift" => .Some(42)
-        "Alt" => .Some(56)
-        "Space" => .Some(57)
+        "Return" | "Enter" => .Some(28)
+        "Ctrl" | "ctrl" | "control" => .Some(29)
+        "Shift" | "shift" => .Some(42)
+        "Alt" | "alt" => .Some(56)
+        "Space" | " " => .Some(57)
         "CapsLock" => .Some(58)
+        "Print" | "PrintScreen" => .Some(99)
         "Home" => .Some(102)
-        "Up" => .Some(103)
+        "Up" | "ArrowUp" => .Some(103)
         "PageUp" => .Some(104)
-        "Left" => .Some(105)
-        "Right" => .Some(106)
+        "Left" | "ArrowLeft" => .Some(105)
+        "Right" | "ArrowRight" => .Some(106)
         "End" => .Some(107)
-        "Down" => .Some(108)
+        "Down" | "ArrowDown" => .Some(108)
         "PageDown" => .Some(109)
         "Insert" => .Some(110)
-        "Delete" => .Some(111)
-        "Super" => .Some(125)
+        "Delete" | "Del" => .Some(111)
+        "Super" | "super" | "meta" => .Some(125)
+        "Menu" => .Some(139)
+        "-" | "minus" => .Some(12)
+        "=" | "equal" => .Some(13)
+        "[" | "bracketleft" => .Some(26)
+        "]" | "bracketright" => .Some(27)
+        ";" | "semicolon" => .Some(39)
+        "'" | "apostrophe" => .Some(40)
+        "`" | "grave" => .Some(41)
+        "\\" | "backslash" => .Some(43)
+        "," | "comma" => .Some(51)
+        "." | "period" => .Some(52)
+        "/" | "slash" => .Some(53)
+        "KP_Multiply" => .Some(55)
+        "KP_7" => .Some(71)
+        "KP_8" => .Some(72)
+        "KP_9" => .Some(73)
+        "KP_Subtract" => .Some(74)
+        "KP_4" => .Some(75)
+        "KP_5" => .Some(76)
+        "KP_6" => .Some(77)
+        "KP_Add" => .Some(78)
+        "KP_1" => .Some(79)
+        "KP_2" => .Some(80)
+        "KP_3" => .Some(81)
+        "KP_0" => .Some(82)
+        "KP_Decimal" => .Some(83)
+        "KP_Enter" => .Some(96)
+        "KP_Divide" => .Some(98)
         "1" => .Some(2)
         "2" => .Some(3)
         "3" => .Some(4)
@@ -774,6 +827,7 @@ xkb_keycodes "bwl" {
     <AB09> = 60;
     <AB10> = 61;
     <RTSH> = 62;
+    <KPMU> = 63;
     <LALT> = 64;
     <SPCE> = 65;
     <CAPS> = 66;
@@ -787,9 +841,25 @@ xkb_keycodes "bwl" {
     <FK08> = 74;
     <FK09> = 75;
     <FK10> = 76;
+    <KP7> = 79;
+    <KP8> = 80;
+    <KP9> = 81;
+    <KPSU> = 82;
+    <KP4> = 83;
+    <KP5> = 84;
+    <KP6> = 85;
+    <KPAD> = 86;
+    <KP1> = 87;
+    <KP2> = 88;
+    <KP3> = 89;
+    <KP0> = 90;
+    <KPDL> = 91;
     <FK11> = 95;
     <FK12> = 96;
+    <KPEN> = 104;
     <RCTL> = 105;
+    <KPDV> = 106;
+    <PRSC> = 107;
     <RALT> = 108;
     <HOME> = 110;
     <UP> = 111;
@@ -803,6 +873,7 @@ xkb_keycodes "bwl" {
     <DELE> = 119;
     <LWIN> = 133;
     <RWIN> = 134;
+    <MENU> = 147;
 };
 xkb_types "bwl" {
     virtual_modifiers Alt, Super;
@@ -923,6 +994,24 @@ xkb_symbols "bwl" {
     key <PGDN> { [ Next ] };
     key <INS> { [ Insert ] };
     key <DELE> { [ Delete ] };
+    key <PRSC> { [ Print ] };
+    key <MENU> { [ Menu ] };
+    key <KP0> { [ KP_0 ] };
+    key <KP1> { [ KP_1 ] };
+    key <KP2> { [ KP_2 ] };
+    key <KP3> { [ KP_3 ] };
+    key <KP4> { [ KP_4 ] };
+    key <KP5> { [ KP_5 ] };
+    key <KP6> { [ KP_6 ] };
+    key <KP7> { [ KP_7 ] };
+    key <KP8> { [ KP_8 ] };
+    key <KP9> { [ KP_9 ] };
+    key <KPDL> { [ KP_Decimal ] };
+    key <KPEN> { [ KP_Enter ] };
+    key <KPAD> { [ KP_Add ] };
+    key <KPSU> { [ KP_Subtract ] };
+    key <KPMU> { [ KP_Multiply ] };
+    key <KPDV> { [ KP_Divide ] };
     modifier_map Shift { <LFSH>, <RTSH> };
     modifier_map Lock { <CAPS> };
     modifier_map Control { <LCTL>, <RCTL> };

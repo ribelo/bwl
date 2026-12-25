@@ -138,12 +138,15 @@ pub struct PixelCanvas {
     pub rgba: Vec<u8>
 }
 
-/// A buffer and where its top-left corner goes.
+/// A buffer, where its top-left corner goes, and how it is cropped and scaled. It covers [[content_extent]]
+/// canvas pixels.
 @derive(Copy, std.Eq, std.Show)
 pub struct CompositeItem {
     pub buffer: BufferId
     pub x: i32
     pub y: i32
+    pub scale: i32 = 1
+    pub viewport: ViewportState = ViewportState {}
 }
 
 pub fn ShmStore.new() -> ShmStore {
@@ -307,6 +310,41 @@ pub fn ShmStore.blit_buffer(
     }
 }
 
+/// Draws `item` over `canvas` at its size, dropping what falls outside: each canvas pixel takes the buffer
+/// pixel under its centre. A source rectangle is cut to the buffer. Fails as [[ShmStore.blit_buffer]] does,
+/// which draws what is neither cropped nor scaled.
+pub fn ShmStore.blit_item(s: ShmStore, item: CompositeItem, mut canvas: PixelCanvas) needs { ScmSys } fails { ShmError } {
+    let v = item.viewport
+    if item.scale <= 1 && !v.has_source && !v.has_dest {
+        s.blit_buffer(item.buffer, mut canvas, item.x, item.y)?
+        return
+    }
+    let .Some(b) = s.get_buffer(item.buffer) else { fail .BufferNotFound }
+    if canvas.rgba.len() != canvas_bytes(canvas.width, canvas.height) { fail .InvalidDimensions }
+    let extent = content_extent(item.scale, v, b.width, b.height)
+    let (skip_x, at_x, cols) = clip(item.x, extent.width, canvas.width)
+    let (skip_y, at_y, rows) = clip(item.y, extent.height, canvas.height)
+    let across = sample_side(v.has_source, v.src_x, v.src_w, item.scale, b.width, extent.width)
+    let down = sample_side(v.has_source, v.src_y, v.src_h, item.scale, b.height, extent.height)
+    if cols == 0 || rows == 0 || across.length == 0 || down.length == 0 { return }
+    let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
+
+    let columns: Vec<u64> = Vec.with_capacity(cols)
+    for x in 0..cols { columns.push(sample_pixel(across, skip_x + x)) }
+    let line: Vec<u8> = Vec.filled(cols * BYTES_PER_PIXEL, 0)
+    let block: Vec<u8> = []
+    let drawn: Option<u64> = .None
+    for y in 0..rows {
+        let row = sample_pixel(down, skip_y + y)
+        // An enlarged row repeats.
+        if drawn != .Some(row) {
+            read_columns(s.pools[slot], b.offset + row * b.stride.to_u64(), columns, mut block, mut line)?
+            drawn = .Some(row)
+        }
+        draw_rows(b.format, line, line.len(), line.len(), 1, mut canvas, at_x, at_y + y)
+    }
+}
+
 /// Draws `layers`, bottom first, on a transparent canvas.
 pub fn ShmStore.composite_layers(
     s: ShmStore,
@@ -317,7 +355,7 @@ pub fn ShmStore.composite_layers(
     if width.to_u64() * height.to_u64() > MAX_CANVAS_BYTES / BYTES_PER_PIXEL { fail .InvalidDimensions }
     let canvas = PixelCanvas.new_transparent(width, height)
     for layer in layers {
-        s.blit_buffer(layer.buffer, mut canvas, layer.x, layer.y)?
+        s.blit_item(layer, mut canvas)?
     }
     canvas
 }
@@ -338,8 +376,9 @@ pub fn ShmStore.composite_window_bounds(
         let .Some(b) = s.get_buffer(layer.buffer) else { fail .BufferNotFound }
         left = std.num.min(left, layer.x)
         top = std.num.min(top, layer.y)
-        right = std.num.max(right, layer.x.to_i64() + b.width.to_i64())
-        bottom = std.num.max(bottom, layer.y.to_i64() + b.height.to_i64())
+        let extent = content_extent(layer.scale, layer.viewport, b.width, b.height)
+        right = std.num.max(right, layer.x.to_i64() + extent.width.to_i64())
+        bottom = std.num.max(bottom, layer.y.to_i64() + extent.height.to_i64())
     }
     let w = (right - left.to_i64()).to_u64()
     let h = (bottom - top.to_i64()).to_u64()
@@ -419,6 +458,70 @@ priv fn clip(at: i32, len: u32, limit: u32) -> (u64, u64, u64) {
     let end = std.num.min(at.to_i64() + len.to_i64(), limit.to_i64())
     if end <= first { return (0, 0, 0) }
     ((first - at.to_i64()).to_u64(), first.to_u64(), (end - first).to_u64())
+}
+
+/// How the pixels of one side of a scaled buffer map to the canvas. `from` and `length` are the source in 256ths
+/// of a buffer pixel, inside the buffer; `shown` is the number of canvas pixels it covers.
+@derive(Copy)
+priv struct Sampling {
+    from: u64
+    length: u64
+    shown: u64
+}
+
+/// The source starts at `start` and is `length` long, both in surface units, or is all `pixels` of the buffer.
+priv fn sample_side(cropped: bool, start: Fixed, length: Fixed, scale: i32, pixels: u32, shown: u32) -> Sampling {
+    let end = pixels.to_u64() * 256
+    if !cropped { return Sampling { from: 0, length: end, shown: shown.to_u64() } }
+    let factor = std.num.max(scale, 1).to_u64()
+    let from = std.num.min(std.num.max(start.raw, 0).to_u64() * factor, end)
+    let wanted = std.num.max(length.raw, 0).to_u64() * factor
+    Sampling { from, length: std.num.min(wanted, end - from), shown: shown.to_u64() }
+}
+
+/// The buffer pixel under the centre of canvas pixel `at`, which is below `shown`.
+priv fn sample_pixel(s: Sampling, at: u64) -> u64 {
+    // floor((2 at + 1) * length / (2 shown)), taken apart: whole, the product could exceed 64 bits.
+    let centre = 2 * at + 1
+    let whole = centre * (s.length / s.shown)
+    let rest = whole % 2 * s.shown + centre * (s.length % s.shown)
+    (s.from + whole / 2 + rest / (2 * s.shown)) / 256
+}
+
+/// Gathers the pixels `columns`, which never decrease, of the row at `row` in `pool` into `line`. `block` is
+/// scratch space. Columns far apart are read in parts, so that no read exceeds [[MAX_READ_BYTES]].
+priv fn read_columns(pool: ShmPool, row: u64, columns: Vec<u64>, mut block: Vec<u8>, mut line: Vec<u8>)
+    needs { ScmSys } fails { ShmError } {
+    let i: u64 = 0
+    while i < columns.len() {
+        let first = columns[i]
+        let end = i + 1
+        if (columns[columns.len() - 1] - first + 1) * BYTES_PER_PIXEL <= MAX_READ_BYTES {
+            end = columns.len()
+        } else {
+            while end < columns.len() && (columns[end] - first + 1) * BYTES_PER_PIXEL <= MAX_READ_BYTES { end += 1 }
+        }
+        let from = row + first * BYTES_PER_PIXEL
+        let span = (columns[end - 1] - first + 1) * BYTES_PER_PIXEL
+        match pool.fd {
+            .Some(fd) => {
+                if block.len() < span { block.resize_u8(span, 0) }
+                read_file(fd, mut block.slice_mut(0, span), from)?
+                pick_pixels(block.view_range(0, span), columns, first, i, end, mut line)
+            },
+            .None => pick_pixels(pool.bytes.view_range(from, from + span), columns, first, i, end, mut line),
+        }
+        i = end
+    }
+}
+
+/// Copies pixel `columns[i]` to pixel `i` of `line` for `i` in `from..to`; `src` starts at pixel `first`.
+priv fn pick_pixels(src: [u8], columns: Vec<u64>, first: u64, from: u64, to: u64, mut line: Vec<u8>) {
+    for i in from..to {
+        let at = (columns[i] - first) * BYTES_PER_PIXEL
+        let out = i * BYTES_PER_PIXEL
+        for channel in 0..BYTES_PER_PIXEL { line[out + channel] = src[at + channel] }
+    }
 }
 
 /// Draws `rows` rows of `row_bytes` each, `stride` apart in `src`, with the first pixel at `(at_x, at_y)`.

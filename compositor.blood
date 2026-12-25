@@ -1,5 +1,5 @@
 /// The headless Phase 1 compositor: [[Server]], [[ShmStore]], [[SurfaceTable]] and [[SeatState]] behind
-/// eight Wayland globals.
+/// ten Wayland globals.
 ///
 /// The caller loops on [[Compositor.step]] and reads its events; between steps it captures windows and
 /// injects input. Replies and injected input are queued, and the next step sends them.
@@ -13,7 +13,10 @@
 namespace bwl
 
 /// The globals' registry names are their positions here, from 1.
-priv const GLOBAL_COUNT: u32 = 8
+priv const GLOBAL_COUNT: u32 = 10
+
+/// The global only advertised with `CompositorConfig.advertise_ssd`.
+priv const DECORATION_GLOBAL: u32 = 10
 
 priv const NS_PER_MS: u64 = 1_000_000
 
@@ -71,8 +74,10 @@ priv struct SurfaceRec {
     xdg_obj: u32 = 0
     /// The live `xdg_toplevel`, `xdg_popup` or `wl_subsurface`, or `0`.
     role_obj: u32 = 0
-    pending_scale: i32 = 1
-    scale: i32 = 1
+    /// The live `zxdg_toplevel_decoration_v1` of the toplevel, or `0`.
+    decoration_obj: u32 = 0
+    /// The live `wp_viewport`, or `0`.
+    viewport_obj: u32 = 0
     /// Whether `WindowMapped` was reported and `WindowUnmapped` was not.
     announced: bool = false
     /// Counts what changed anywhere in the window: root, sub-surfaces and popups.
@@ -167,6 +172,10 @@ priv enum Request {
     Popup(bwl.proto.xdg_shell.XdgPopupRequest)
     TextInputManager(bwl.proto.text_input_v3.ZwpTextInputManagerV3Request)
     TextInput(bwl.proto.text_input_v3.ZwpTextInputV3Request)
+    Viewporter(bwl.proto.viewporter.WpViewporterRequest)
+    Viewport(bwl.proto.viewporter.WpViewportRequest)
+    DecorationManager(bwl.proto.xdg_decoration_v1.ZxdgDecorationManagerV1Request)
+    Decoration(bwl.proto.xdg_decoration_v1.ZxdgToplevelDecorationV1Request)
 }
 
 /// One request and what it takes out of the receive buffer.
@@ -319,13 +328,13 @@ pub fn Compositor.windows(c: Compositor) -> Vec<WindowSnapshot> {
 
 /// The toplevel `surface`, or `.None` when it is no longer (or never was) one.
 ///
-/// Its size is that of the window geometry if the client set one, else that of its buffer, and `0` while
+/// Its size is that of the window geometry if the client set one, else that of its surface, and `0` while
 /// it has no content. `pid` is the process that connected, or `0` when the kernel does not tell.
 pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<WindowSnapshot> {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return .None }
     let .Some(state) = c.surfaces.get_view(surface) else { return .None }
     let .Some(toplevel) = state.toplevel else { return .None }
-    let (width, height) = c.window_size(surface, rec.scale)
+    let (width, height) = c.window_size(surface)
     let popup_count: u32 = 0
     let subsurface_count: u32 = 0
     for layer in c.surfaces.collect_window_layers(surface) {
@@ -356,9 +365,10 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
     })
 }
 
-/// Draws a toplevel with its sub-surfaces and, if asked, its popups, in buffer pixels. The canvas holds
-/// all of them, so it is larger than the root surface when one sticks out; `(origin_x, origin_y)` is the
-/// canvas's top-left corner seen from the root surface's, and never positive.
+/// Draws a toplevel with its sub-surfaces and, if asked, its popups, one canvas pixel to a unit of surface
+/// coordinates, whatever the scale of their buffers. The canvas holds all of them, so it is larger than the root
+/// surface when one sticks out; `(origin_x, origin_y)` is the canvas's top-left corner seen from the root
+/// surface's, and never positive.
 pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popups: bool) -> CapturedWindow
     needs { ScmSys } fails { CompositorError } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
@@ -386,30 +396,61 @@ pub fn Compositor.window_bounds(c: Compositor, surface: SurfaceId, include_popup
     c.window_items(surface, include_popups)?.1
 }
 
-/// The layers of a toplevel, bottom first and placed from its root's corner in buffer pixels, and their bounds.
+/// The layers of a toplevel, bottom first and placed from its root's corner, and their bounds.
 priv fn Compositor.window_items(c: Compositor, surface: SurfaceId, include_popups: bool) -> (Vec<CompositeItem>, WindowBounds)
     fails { CompositorError } {
-    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
     if state.toplevel is .None { fail .WindowNotFound { surface } }
     let .Some(root) = state.committed_buffer else { fail .NoCommittedBuffer { surface } }
     let .Some(root_buffer) = c.shm.get_buffer(BufferId { raw: root.raw }) else { fail .NoCommittedBuffer { surface } }
+    let extent = surface_extent(state, root_buffer.width, root_buffer.height)
     let items: Vec<CompositeItem> = []
     for layer in c.surfaces.collect_window_layers(surface) {
         if include_popups || !c.is_in_popup(layer.surface) {
             items.push(CompositeItem {
                 buffer: BufferId { raw: layer.buffer.raw },
-                x: scale_coordinate(layer.x, rec.scale),
-                y: scale_coordinate(layer.y, rec.scale),
+                x: layer.x,
+                y: layer.y,
+                scale: layer.scale,
+                viewport: layer.viewport,
             })
         }
     }
     try {
-        let (origin_x, origin_y, width, height) = c.shm.composite_window_bounds(root_buffer.width, root_buffer.height, items)?
+        let (origin_x, origin_y, width, height) = c.shm.composite_window_bounds(extent.width, extent.height, items)?
         (move items, WindowBounds { origin_x, origin_y, width, height })
     } catch {
         e => fail CompositorError.Shm { detail: "$e" },
     }
+}
+
+/// Asks the client to close a window, as a close button does. It may take its time, or refuse.
+pub fn Compositor.close_window(mut c: Compositor, surface: SurfaceId) needs { SocketIo } fails { CompositorError } {
+    let rec = c.toplevel_rec(surface)?
+    c.emit(rec.client) { mut w => try bwl.proto.xdg_shell.encode_xdg_toplevel_close(mut w, rec.role_obj) }
+}
+
+/// Asks the client to give a window the size `width` by `height`, which counts without its shadows. The window
+/// changes when the client commits its answer. One still waiting for its first configure gets the size with that.
+pub fn Compositor.resize_window(mut c: Compositor, surface: SurfaceId, width: u32, height: u32)
+    needs { SocketIo } fails { CompositorError } {
+    let limit = std.i32.MAX.to_u32()
+    if width == 0 || height == 0 || width > limit || height > limit {
+        fail .InvalidInput { detail: "invalid window size ${width}x${height}" }
+    }
+    c.toplevel_rec(surface)?
+    if (try c.surfaces.toplevel_set_configured_size(surface, width.to_i32(), height.to_i32())).is_err() {
+        fail .WindowNotFound { surface }
+    }
+    c.reconfigure(surface)
+}
+
+/// The record of a live toplevel.
+priv fn Compositor.toplevel_rec(c: Compositor, surface: SurfaceId) -> SurfaceRec fails { CompositorError } {
+    let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
+    let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
+    if state.toplevel is .None { fail .WindowNotFound { surface } }
+    rec
 }
 
 /// Types `text` through the client's text input, focusing the surface first. Returns `false` when the
@@ -586,8 +627,16 @@ priv fn global_at(name: u32) -> Option<(str, u32)> {
         6 => .Some((bwl.proto.wayland.WL_DATA_DEVICE_MANAGER_INTERFACE, 3))
         7 => .Some((bwl.proto.wayland.WL_OUTPUT_INTERFACE, 4))
         8 => .Some((bwl.proto.text_input_v3.ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE, 1))
+        9 => .Some((bwl.proto.viewporter.WP_VIEWPORTER_INTERFACE, 1))
+        DECORATION_GLOBAL => .Some((bwl.proto.xdg_decoration_v1.ZXDG_DECORATION_MANAGER_V1_INTERFACE, 1))
         _ => .None
     }
+}
+
+/// [[global_at]] of the globals this compositor advertises.
+priv fn Compositor.global(c: Compositor, name: u32) -> Option<(str, u32)> {
+    if name == DECORATION_GLOBAL && !c.config.advertise_ssd { return .None }
+    global_at(name)
 }
 
 /// Decodes the request of one whole message to an object of `interface`; `.None` is an unknown opcode.
@@ -651,6 +700,14 @@ priv fn decode_request(interface: str, opcode: u16, mut r: WireReader, data: [u8
             (bwl.proto.text_input_v3.decode_zwp_text_input_manager_v3_request(opcode, mut r, data, fds)?).map { move q => Request.TextInputManager(q) }
         "zwp_text_input_v3" =>
             (bwl.proto.text_input_v3.decode_zwp_text_input_v3_request(opcode, mut r, data, fds)?).map { move q => Request.TextInput(q) }
+        "wp_viewporter" =>
+            (bwl.proto.viewporter.decode_wp_viewporter_request(opcode, mut r, data, fds)?).map { move q => Request.Viewporter(q) }
+        "wp_viewport" =>
+            (bwl.proto.viewporter.decode_wp_viewport_request(opcode, mut r, data, fds)?).map { move q => Request.Viewport(q) }
+        "zxdg_decoration_manager_v1" =>
+            (bwl.proto.xdg_decoration_v1.decode_zxdg_decoration_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.DecorationManager(q) }
+        "zxdg_toplevel_decoration_v1" =>
+            (bwl.proto.xdg_decoration_v1.decode_zxdg_toplevel_decoration_v1_request(opcode, mut r, data, fds)?).map { move q => Request.Decoration(q) }
         _ => .None
     }
 }
@@ -714,6 +771,10 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .Popup(q) => c.on_popup(at, q, mut out)?
         .TextInputManager(q) => c.on_text_input_manager(at, q)?
         .TextInput(q) => c.on_text_input(at, q)?
+        .Viewporter(q) => c.on_viewporter(at, q)?
+        .Viewport(q) => c.on_viewport(at, q)?
+        .DecorationManager(q) => c.on_decoration_manager(at, q)?
+        .Decoration(q) => c.on_decoration(at, q)?
     }
 }
 
@@ -799,12 +860,14 @@ priv fn Compositor.on_display(mut c: Compositor, at: Target, q: bwl.proto.waylan
         }
         .GetRegistry(registry) => {
             c.add_object(at.client, registry, bwl.proto.wayland.WL_REGISTRY_INTERFACE, 1, 0)?
+            let globals: Vec<(u32, str, u32)> = []
+            for name in 1..=GLOBAL_COUNT {
+                if c.global(name) is .Some(global) { globals.push((name, global.0.clone(), global.1)) }
+            }
             c.emit(at.client) { mut w =>
                 try {
-                    for name in 1..=GLOBAL_COUNT {
-                        if global_at(name) is .Some(global) {
-                            bwl.proto.wayland.encode_wl_registry_global(mut w, registry, name, global.0, global.1)?
-                        }
+                    for global in globals {
+                        bwl.proto.wayland.encode_wl_registry_global(mut w, registry, global.0, global.1, global.2)?
                     }
                 }
             }
@@ -821,7 +884,7 @@ priv fn Compositor.finish_callback(mut c: Compositor, client: ClientId, callback
 /// Handles `wl_registry.bind` and sends what the new object starts with.
 priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: UntypedNewId) needs { SocketIo } fails { Fault } {
     let (client, obj, version) = (at.client, id.id, id.version)
-    let known = match global_at(name) {
+    let known = match c.global(name) {
         .Some(global) => global.0 == id.interface && version >= 1 && version <= global.1
         .None => false
     }
@@ -1069,6 +1132,7 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
             c.check(rec, try c.surfaces.add_frame_callback(surface, callback))?
         }
         .Commit => {
+            c.check_viewport(rec)?
             let done = try c.surfaces.commit(surface)
             match move done {
                 .Ok(outcome) => c.after_commit(surface, move outcome, mut out)
@@ -1079,7 +1143,7 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
             if scale <= 0 {
                 fail fault(at.object, bwl.proto.wayland.WL_SURFACE_ERROR_INVALID_SCALE, "invalid scale $scale")
             }
-            c.put_rec(SurfaceRec { pending_scale: scale, ..rec })
+            c.check(rec, try c.surfaces.set_buffer_scale(surface, scale))?
         }
         .SetBufferTransform(transform) => {
             if transform < 0 || transform > bwl.proto.wayland.WL_OUTPUT_TRANSFORM_FLIPPED_270.to_i32() {
@@ -1121,10 +1185,6 @@ priv fn surface_fault(rec: SurfaceRec, e: SurfaceError) -> Fault {
 priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outcome: CommitOutcome, mut out: Vec<CompositorEvent>)
     needs { SocketIo, std.sys.Fs } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
-    if rec.scale != rec.pending_scale {
-        rec.scale = rec.pending_scale
-        c.put_rec(rec)
-    }
     c.release_buffers(outcome.released_buffers)
     c.drop_dead_grabs()
     if outcome.needs_initial_configure {
@@ -1229,21 +1289,19 @@ priv fn Compositor.role_of(c: Compositor, surface: SurfaceId) -> SurfaceRole {
     }
 }
 
-priv fn Compositor.window_size(c: Compositor, surface: SurfaceId, scale: i32) -> (u32, u32) {
+priv fn Compositor.window_size(c: Compositor, surface: SurfaceId) -> (u32, u32) {
     let .Some(state) = c.surfaces.get_view(surface) else { return (0, 0) }
     let .Some(content) = state.committed_buffer else { return (0, 0) }
     if state.window_geometry is .Some(rect) {
         return (rect.width.to_u32(), rect.height.to_u32())
     }
     match c.shm.get_buffer(BufferId { raw: content.raw }) {
-        .Some(buffer) => (buffer.width / scale.to_u32(), buffer.height / scale.to_u32())
+        .Some(buffer) => {
+            let extent = surface_extent(state, buffer.width, buffer.height)
+            (extent.width, extent.height)
+        }
         .None => (0, 0)
     }
-}
-
-/// A surface coordinate in buffer pixels, clamped, since both factors are the client's.
-priv fn scale_coordinate(v: i32, scale: i32) -> i32 {
-    std.num.clamp(v.to_i64() * scale.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
 }
 
 /// Tells a surface that it is on the output, through every `wl_output` its client bound.
@@ -1324,6 +1382,7 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
     let scale = c.config.output_scale
     let surface_version = c.object_version(rec.client, rec.surface_obj)
     let role_version = c.object_version(rec.client, rec.role_obj)
+    let tiled = c.config.tiled_states && role_version >= 2
     c.emit(rec.client) { mut w =>
         try {
             if initial && surface_version >= 6 {
@@ -1334,9 +1393,18 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
                     // Maximizing, minimizing and window menus do nothing here.
                     bwl.proto.xdg_shell.encode_xdg_toplevel_wm_capabilities(mut w, rec.role_obj, [])?
                 }
+                if initial && rec.decoration_obj != 0 {
+                    put_decoration(mut w, rec.decoration_obj)?
+                }
                 let states: Vec<u8> = []
                 if top.2 {
                     states.push_u32_le(bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED)
+                }
+                if tiled {
+                    states.push_u32_le(bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_TILED_LEFT)
+                    states.push_u32_le(bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_TILED_RIGHT)
+                    states.push_u32_le(bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_TILED_TOP)
+                    states.push_u32_le(bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_TILED_BOTTOM)
                 }
                 bwl.proto.xdg_shell.encode_xdg_toplevel_configure(mut w, rec.role_obj, top.0, top.1, states)?
             }
@@ -1351,16 +1419,152 @@ priv fn Compositor.send_configure(mut c: Compositor, surface: SurfaceId, initial
     let _ = (try c.surfaces.xdg_mark_configure_sent(surface, serial)).ok()
 }
 
-/// Answers a request that asks for another window state: the state stays, but the client waits for a
-/// configure. Before the first commit, the initial configure is the answer.
+/// Configures a window again. Before the first commit, the initial configure will do.
 priv fn Compositor.reconfigure(mut c: Compositor, surface: SurfaceId) needs { SocketIo } {
-    let sent = match c.surfaces.get_view(surface) {
+    if c.is_configured(surface) {
+        c.send_configure(surface, false)
+    }
+}
+
+/// Whether `surface` was sent its initial configure.
+priv fn Compositor.is_configured(c: Compositor, surface: SurfaceId) -> bool {
+    match c.surfaces.get_view(surface) {
         .Some(state) => surface_configure_sent(state)
         .None => false
     }
-    if sent {
-        c.send_configure(surface, false)
+}
+
+/// Tells a toplevel that the compositor decorates it, which here means that nobody does.
+priv fn put_decoration(mut w: WireWriter, decoration: u32) fails { WireError } {
+    let mode = bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+    bwl.proto.xdg_decoration_v1.encode_zxdg_toplevel_decoration_v1_configure(mut w, decoration, mode)?
+}
+
+/// Answers a decoration request with the one mode there is, and the configure that makes it take effect. The
+/// initial configure brings its own.
+priv fn Compositor.configure_decoration(mut c: Compositor, rec: SurfaceRec) needs { SocketIo } {
+    if c.is_configured(rec.surface) {
+        c.emit(rec.client) { mut w => try put_decoration(mut w, rec.decoration_obj) }
+        c.send_configure(rec.surface, false)
     }
+}
+
+priv fn Compositor.on_decoration_manager(mut c: Compositor, at: Target, q: bwl.proto.xdg_decoration_v1.ZxdgDecorationManagerV1Request)
+    needs { SocketIo } fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .GetToplevelDecoration { id, toplevel } => {
+            let slot = c.tag_of(at.client, toplevel, bwl.proto.xdg_shell.XDG_TOPLEVEL_INTERFACE)?
+            let .Some(found) = c.rec_of_slot(slot) else { fail bad_object(toplevel) }
+            c.add_object(at.client, id, bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_INTERFACE, at.version, slot)?
+            if found.decoration_obj != 0 {
+                let code = bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED
+                fail fault(id, code, "the toplevel has a decoration object")
+            }
+            let rec = SurfaceRec { decoration_obj: id, ..found }
+            c.put_rec(rec)
+            // A toplevel that shows a buffer already is let through, as version 2 of the protocol allows.
+            c.configure_decoration(rec)
+        }
+    }
+}
+
+priv fn Compositor.on_decoration(mut c: Compositor, at: Target, q: bwl.proto.xdg_decoration_v1.ZxdgToplevelDecorationV1Request)
+    needs { SocketIo } fails { Fault } {
+    // The toplevel cannot go before its decoration.
+    let rec = c.target_rec(at)?
+    match q {
+        .Destroy => {
+            c.put_rec(SurfaceRec { decoration_obj: 0, ..rec })
+            c.drop_object(at)
+        }
+        .SetMode(mode) => {
+            let client_side = bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+            if mode != client_side && mode != bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE {
+                fail fault(at.object, bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_INVALID_MODE, "invalid mode $mode")
+            }
+            c.configure_decoration(rec)
+        }
+        .UnsetMode => c.configure_decoration(rec)
+    }
+}
+
+priv fn Compositor.on_viewporter(mut c: Compositor, at: Target, q: bwl.proto.viewporter.WpViewporterRequest) fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .GetViewport { id, surface } => {
+            let rec = c.surface_arg(at.client, surface)?
+            if rec.viewport_obj != 0 {
+                fail fault(at.object, bwl.proto.viewporter.WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, "the surface has a viewport")
+            }
+            c.add_object(at.client, id, bwl.proto.viewporter.WP_VIEWPORT_INTERFACE, at.version, rec.slot)?
+            c.put_rec(SurfaceRec { viewport_obj: id, ..rec })
+        }
+    }
+}
+
+priv fn Compositor.on_viewport(mut c: Compositor, at: Target, q: bwl.proto.viewporter.WpViewportRequest) fails { Fault } {
+    // A viewport may outlive its wl_surface, but then can only be destroyed.
+    let live = c.rec_of_slot(at.tag)
+    if q is .Destroy {
+        if live is .Some(rec) {
+            c.put_rec(SurfaceRec { viewport_obj: 0, ..rec })
+            c.check(rec, try c.surfaces.set_viewport(rec.surface, ViewportState {}))?
+        }
+        c.drop_object(at)
+        return
+    }
+    let .Some(rec) = live else {
+        fail fault(at.object, bwl.proto.viewporter.WP_VIEWPORT_ERROR_NO_SURFACE, "the wl_surface is gone")
+    }
+    let latest = match c.surfaces.get_view(rec.surface) {
+        .Some(state) => surface_latest_viewport(state)
+        .None => ViewportState {}
+    }
+    let wanted = match q {
+        .Destroy => latest
+        .SetSource { x, y, width, height } => {
+            let unset = Fixed.from_int(-1)
+            let has_source = !(x == unset && y == unset && width == unset && height == unset)
+            let zero = Fixed { raw: 0 }
+            if has_source {
+                ViewportState { has_source, src_x: x, src_y: y, src_w: width, src_h: height, ..latest }
+            } else {
+                ViewportState { has_source, src_x: zero, src_y: zero, src_w: zero, src_h: zero, ..latest }
+            }
+        }
+        .SetDestination { width, height } => {
+            if width == -1 && height == -1 {
+                ViewportState { has_dest: false, dst_w: 0, dst_h: 0, ..latest }
+            } else {
+                ViewportState { has_dest: true, dst_w: width, dst_h: height, ..latest }
+            }
+        }
+    }
+    if (try c.surfaces.set_viewport(rec.surface, wanted)).is_err() {
+        fail fault(at.object, bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_VALUE, "invalid rectangle or size")
+    }
+}
+
+/// Refuses a commit that leaves the source rectangle outside of the buffer, or the surface without a whole size.
+/// The commit need not touch the viewport for that: a smaller buffer or another scale will do.
+priv fn Compositor.check_viewport(c: Compositor, rec: SurfaceRec) fails { Fault } {
+    let .Some(state) = c.surfaces.get_view(rec.surface) else { return }
+    let .Some((shown, scale, v)) = surface_next_content(state) else { return }
+    if !v.has_source { return }
+    if !v.has_dest && (v.src_w.raw % 256 != 0 || v.src_h.raw % 256 != 0) {
+        fail fault(rec.viewport_obj, bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_SIZE, "a fractional source needs a destination")
+    }
+    let .Some(buffer) = c.shm.get_buffer(BufferId { raw: shown.raw }) else { return }
+    if !source_fits(v.src_x, v.src_w, scale, buffer.width) || !source_fits(v.src_y, v.src_h, scale, buffer.height) {
+        fail fault(rec.viewport_obj, bwl.proto.viewporter.WP_VIEWPORT_ERROR_OUT_OF_BUFFER, "the source is not inside the buffer")
+    }
+}
+
+/// Whether `length` from `start`, neither negative, ends within `pixels` buffer pixels. The largest values the
+/// client can choose still fit 64 bits.
+priv fn source_fits(start: Fixed, length: Fixed, scale: i32, pixels: u32) -> bool {
+    (start.raw.to_i64() + length.raw.to_i64()) * scale.to_i64() <= pixels.to_i64() * 256
 }
 
 /// Ends `surface`: its callbacks fire, its buffers are released, and the window it was, or was part of,
@@ -1402,11 +1606,11 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
 }
 
 /// Takes the role object from `rec`, so that the client may assign the role anew. [[SurfaceTable]] gives a
-/// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input region is the
-/// `wl_surface`'s own state and stays.
+/// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input region, scale and
+/// viewport are the `wl_surface`'s own state and stay.
 priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs } {
     let surface = c.surfaces.create_surface(rec.client.raw, rec.surface_obj)
-    copy_input_region(mut c.surfaces, rec.surface, surface)
+    copy_surface_state(mut c.surfaces, rec.surface, surface)
     c.retire_surface(rec.surface, mut out)
     let fresh = SurfaceRec { surface, role_obj: 0, announced: false, damage_seq: 0, ..rec }
     c.slots.insert(rec.slot, surface.raw)
@@ -1414,18 +1618,26 @@ priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Ve
     fresh
 }
 
-/// Gives `to` the input region of `from`: the committed one, counting a commit that waits for a parent, and
-/// the pending one. Like [[move_popup]], this reaches into the table's state.
-priv fn copy_input_region(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) {
+/// Gives `to` the input region, scale and viewport of `from`: the committed ones, counting a commit that waits
+/// for a parent, and the pending ones. Like [[move_popup]], this reaches into the table's state.
+priv fn copy_surface_state(mut t: SurfaceTable, from: SurfaceId, to: SurfaceId) {
     let .Some(old) = surface_find(t, from) else { return }
     let .Some(new) = surface_find(t, to) else { return }
     let current = t.surfaces[old].input_region.clone()
-    if t.surfaces[old].cached is .Some(change) && change.input_region is .Some(waiting) {
-        current = waiting.clone()
+    let scale = t.surfaces[old].buffer_scale
+    let viewport = t.surfaces[old].viewport
+    if t.surfaces[old].cached is .Some(change) {
+        if change.input_region is .Some(waiting) { current = waiting.clone() }
+        scale = change.buffer_scale ?? scale
+        viewport = change.viewport ?? viewport
     }
     let pending = t.surfaces[old].pending_input_region.clone()
     t.surfaces[new].input_region = move current
     t.surfaces[new].pending_input_region = move pending
+    t.surfaces[new].buffer_scale = scale
+    t.surfaces[new].pending_buffer_scale = t.surfaces[old].pending_buffer_scale
+    t.surfaces[new].viewport = viewport
+    t.surfaces[new].pending_viewport = t.surfaces[old].pending_viewport
 }
 
 priv fn Compositor.on_subcompositor(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSubcompositorRequest) fails { Fault } {
@@ -1645,7 +1857,13 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
     let rec = c.target_rec(at)?
     let surface = rec.surface
     match q {
-        .Destroy => c.destroy_xdg_role(at, rec, mut out)
+        .Destroy => {
+            if rec.decoration_obj != 0 {
+                let code = bwl.proto.xdg_decoration_v1.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED
+                fail fault(rec.decoration_obj, code, "the toplevel went before its decoration")
+            }
+            c.destroy_xdg_role(at, rec, mut out)
+        }
         .SetParent(parent) => {
             let above: Option<SurfaceId> = match parent {
                 .Some(id) => {
@@ -2040,8 +2258,9 @@ priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fi
         let layer = layers[layers.len() - 1 - back]
         let .Some(rec) = c.recs.lookup(layer.surface.raw) else { continue }
         let .Some(buffer) = c.shm.get_buffer(BufferId { raw: layer.buffer.raw }) else { continue }
-        let x = offset_within(wx, layer.x, buffer.width, rec.scale)
-        let y = offset_within(wy, layer.y, buffer.height, rec.scale)
+        let extent = content_extent(layer.scale, layer.viewport, buffer.width, buffer.height)
+        let x = offset_within(wx, layer.x, extent.width)
+        let y = offset_within(wy, layer.y, extent.height)
         if x is .Some(sx) && y is .Some(sy) {
             let accepts = match c.surfaces.get_view(layer.surface) {
                 .Some(state) => state.input_region.contains(sx, sy)
@@ -2060,11 +2279,11 @@ priv fn offset_from(at: Fixed, start: i32) -> Fixed {
     Fixed { raw: surface_clamp_i32(at.raw.to_i64() - start.to_i64() * 256) }
 }
 
-/// How far `at` lies into the extent that starts at `start` and is `pixels` buffer pixels long, or
-/// `.None` outside it. Computed in 64 bits, since the client chooses `start`, `pixels` and `scale`.
-priv fn offset_within(at: Fixed, start: i32, pixels: u32, scale: i32) -> Option<Fixed> {
+/// How far `at` lies into the extent that starts at `start` and is `length` long, or `.None` outside it.
+/// Computed in 64 bits, since the client chooses `start` and `length`.
+priv fn offset_within(at: Fixed, start: i32, length: u32) -> Option<Fixed> {
     let offset = at.raw.to_i64() - start.to_i64() * 256
-    if offset < 0 || offset * scale.to_i64() >= pixels.to_i64() * 256 || offset > std.i32.MAX.to_i64() {
+    if offset < 0 || offset >= length.to_i64() * 256 || offset > std.i32.MAX.to_i64() {
         return .None
     }
     .Some(Fixed { raw: offset.to_i32() })
@@ -2104,6 +2323,18 @@ priv fn Compositor.send_actions(mut c: Compositor, actions: Vec<SeatAction>) nee
             }
             .PointerAxis { client_id, pointer_obj, time_ms, axis, value } => c.emit(ClientId { raw: client_id }) { mut w =>
                 try bwl.proto.wayland.encode_wl_pointer_axis(mut w, pointer_obj, time_ms, axis, value)
+            }
+            .PointerAxisSource { client_id, pointer_obj, source } => {
+                if c.object_version(ClientId { raw: client_id }, pointer_obj) >= 5 {
+                    c.emit(ClientId { raw: client_id }) { mut w => try bwl.proto.wayland.encode_wl_pointer_axis_source(mut w, pointer_obj, source) }
+                }
+            }
+            .PointerAxisValue120 { client_id, pointer_obj, axis, value120 } => {
+                if c.object_version(ClientId { raw: client_id }, pointer_obj) >= 8 {
+                    c.emit(ClientId { raw: client_id }) { mut w =>
+                        try bwl.proto.wayland.encode_wl_pointer_axis_value120(mut w, pointer_obj, axis, value120)
+                    }
+                }
             }
             .PointerFrame { client_id, pointer_obj } => {
                 if c.object_version(ClientId { raw: client_id }, pointer_obj) >= 5 {

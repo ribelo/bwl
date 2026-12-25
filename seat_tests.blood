@@ -141,13 +141,35 @@ test "single active: the pointer leaves one client for another, and scrolls" {
         .PointerFrame { client_id: 1, pointer_obj: 11 },
         .PointerEnter { client_id: 2, pointer_obj: 11, serial: 3, surface_obj: 21, sx: at(8), sy: at(9) },
         .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerAxisSource { client_id: 2, pointer_obj: 11, source: 0 },
         .PointerAxis { client_id: 2, pointer_obj: 11, time_ms: 2, axis: 0, value: at(-15) },
+        .PointerAxisValue120 { client_id: 2, pointer_obj: 11, axis: 0, value120: -120 },
         .PointerAxis { client_id: 2, pointer_obj: 11, time_ms: 2, axis: 1, value: at(1) },
+        .PointerAxisValue120 { client_id: 2, pointer_obj: 11, axis: 1, value120: 8 },
         .PointerFrame { client_id: 2, pointer_obj: 11 },
+        .PointerAxisSource { client_id: 2, pointer_obj: 11, source: 0 },
         .PointerAxis { client_id: 2, pointer_obj: 11, time_ms: 3, axis: 0, value: at(15) },
+        .PointerAxisValue120 { client_id: 2, pointer_obj: 11, axis: 0, value120: 120 },
         .PointerFrame { client_id: 2, pointer_obj: 11 },
     ]
     assert out == want
+}
+
+test "a wheel's 120ths round to the nearest, are never lost, and cover the whole range" {
+    let cases: Vec<(i32, i32)> = [
+        (0, 0), (1, 1), (-1, -1), (15, 1), (47, 1), (48, 2), (-47, -1), (-48, -2), (3840, 120), (-3840, -120), (7680, 240),
+        (std.i32.MAX, 67_108_864), (std.i32.MIN, -67_108_864),
+    ]
+    for c in cases {
+        assert wheel_value120(Fixed { raw: c.0 }) == c.1
+    }
+    // Without any movement there is no axis, and so no source.
+    let s = two_clients(.SingleActive)
+    let out: Vec<SeatAction> = []
+    s.send_pointer_move(1, 100, 20, 1, at(0), at(0), mut out)
+    out.clear()
+    s.send_pointer_scroll(1, 100, 20, 2, at(0), at(0), at(0), at(0), mut out)
+    assert out == [SeatAction.PointerFrame { client_id: 1, pointer_obj: 11 }]
 }
 
 test "objects bound after focus are entered at once" {
@@ -425,12 +447,59 @@ test "the keymap has every section and key the seat can send" {
     assert MINIMAL_XKB_KEYMAP.ends_with("};")
     assert !std.bytes.of_str(MINIMAL_XKB_KEYMAP).contains(0)
     for name in ["Return", "Escape", "Tab", "BackSpace", "Space", "Up", "Down", "Left", "Right", "Ctrl", "Shift", "Alt",
-        "Super", "a", "z", "0", "9", "F1", "F12", "Home", "End", "PageUp", "PageDown", "Delete"] {
+        "Super", "a", "z", "0", "9", "F1", "F12", "Home", "End", "PageUp", "PageDown", "Delete", "Insert", "CapsLock",
+        "minus", "equal", "bracketleft", "bracketright", "semicolon", "apostrophe", "grave", "backslash", "comma",
+        "period", "slash", "Print", "Menu", "KP_0", "KP_1", "KP_2", "KP_3", "KP_4", "KP_5", "KP_6", "KP_7", "KP_8",
+        "KP_9", "KP_Enter", "KP_Add", "KP_Subtract", "KP_Multiply", "KP_Divide", "KP_Decimal"] {
         let .Some(code) = evdev_key_from_name(name) else {
             std.test.fail_msg(name)
             continue
         }
         assert MINIMAL_XKB_KEYMAP.contains("> = ${code + 8};")
+    }
+}
+
+/// The symbols list of the key with evdev code `code` in the keymap.
+priv fn keymap_symbols(code: u32) -> Option<str> {
+    let lines = MINIMAL_XKB_KEYMAP.split("\n")
+    let name: Option<str> = .None
+    for line in lines {
+        if line.ends_with("> = ${code + 8};") { name = .Some(line.trim().replace(" = ${code + 8};", "")) }
+    }
+    let .Some(key) = name else { return .None }
+    for line in lines {
+        if line.contains("key $key {") { return .Some(line.clone()) }
+    }
+    .None
+}
+
+test "punctuation, keypad and alias names reach the key with that symbol" {
+    let cases: Vec<(str, str, u32, str)> = [
+        ("-", "minus", 12, "minus"), ("=", "equal", 13, "equal"), ("[", "bracketleft", 26, "bracketleft"),
+        ("]", "bracketright", 27, "bracketright"), (";", "semicolon", 39, "semicolon"), ("'", "apostrophe", 40, "apostrophe"),
+        ("`", "grave", 41, "grave"), ("\\", "backslash", 43, "backslash"), (",", "comma", 51, "comma"),
+        (".", "period", 52, "period"), ("/", "slash", 53, "slash"),
+        ("Enter", "Return", 28, "Return"), ("Esc", "Escape", 1, "Escape"), ("Backspace", "BackSpace", 14, "BackSpace"),
+        ("Del", "Delete", 111, "Delete"), (" ", "Space", 57, "space"), ("ArrowUp", "Up", 103, "Up"),
+        ("ArrowDown", "Down", 108, "Down"), ("ArrowLeft", "Left", 105, "Left"), ("ArrowRight", "Right", 106, "Right"),
+        ("PrintScreen", "Print", 99, "Print"), ("Menu", "Menu", 139, "Menu"), ("Insert", "Insert", 110, "Insert"),
+        ("CapsLock", "CapsLock", 58, "Caps_Lock"), ("ctrl", "control", 29, "Control_L"), ("shift", "Shift", 42, "Shift_L"),
+        ("alt", "Alt", 56, "Alt_L"), ("super", "meta", 125, "Super_L"),
+        ("KP_0", "KP_0", 82, "KP_0"), ("KP_1", "KP_1", 79, "KP_1"), ("KP_2", "KP_2", 80, "KP_2"), ("KP_3", "KP_3", 81, "KP_3"),
+        ("KP_4", "KP_4", 75, "KP_4"), ("KP_5", "KP_5", 76, "KP_5"), ("KP_6", "KP_6", 77, "KP_6"), ("KP_7", "KP_7", 71, "KP_7"),
+        ("KP_8", "KP_8", 72, "KP_8"), ("KP_9", "KP_9", 73, "KP_9"), ("KP_Enter", "KP_Enter", 96, "KP_Enter"),
+        ("KP_Add", "KP_Add", 78, "KP_Add"), ("KP_Subtract", "KP_Subtract", 74, "KP_Subtract"),
+        ("KP_Multiply", "KP_Multiply", 55, "KP_Multiply"), ("KP_Divide", "KP_Divide", 98, "KP_Divide"),
+        ("KP_Decimal", "KP_Decimal", 83, "KP_Decimal"),
+    ]
+    for c in cases {
+        assert evdev_key_from_name(c.0) == .Some(c.2)
+        assert evdev_key_from_name(c.1) == .Some(c.2)
+        let .Some(symbols) = keymap_symbols(c.2) else {
+            std.test.fail_msg(c.1)
+            continue
+        }
+        assert symbols.contains("[ ${c.3} ]") || symbols.contains("[ ${c.3}, ")
     }
 }
 
@@ -513,6 +582,8 @@ priv fn client_of(action: SeatAction) -> u64 {
         .PointerMotion { client_id, .. } => client_id
         .PointerButton { client_id, .. } => client_id
         .PointerAxis { client_id, .. } => client_id
+        .PointerAxisSource { client_id, .. } => client_id
+        .PointerAxisValue120 { client_id, .. } => client_id
         .PointerFrame { client_id, .. } => client_id
         .TextInputEnter { client_id, .. } => client_id
         .TextInputLeave { client_id, .. } => client_id

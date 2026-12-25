@@ -26,6 +26,26 @@ pub struct Rect {
     pub height: i32
 }
 
+/// Double-buffered `wp_viewport` state for one `wl_surface`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct ViewportState {
+    pub has_source: bool = false
+    pub src_x: Fixed = Fixed { raw: 0 }
+    pub src_y: Fixed = Fixed { raw: 0 }
+    pub src_w: Fixed = Fixed { raw: 0 }
+    pub src_h: Fixed = Fixed { raw: 0 }
+    pub has_dest: bool = false
+    pub dst_w: i32 = 0
+    pub dst_h: i32 = 0
+}
+
+/// Resolved logical surface extent in surface-local coordinates.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceExtent {
+    pub width: u32
+    pub height: u32
+}
+
 /// One `wl_region` operation (`add` or `subtract`), applied in order.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub struct RegionOp {
@@ -182,6 +202,8 @@ priv struct SurfaceChange {
     frame_callbacks: Vec<u32>
     window_geometry: Option<Rect>
     input_region: Option<InputRegion>
+    buffer_scale: Option<i32>
+    viewport: Option<ViewportState>
     below: Vec<SubsurfacePlacement>
     above: Vec<SubsurfacePlacement>
 }
@@ -201,6 +223,8 @@ pub struct SurfaceState {
     pub pending_frame_callbacks: Vec<u32> = []
     pub pending_window_geometry: Option<Rect> = .None
     pub pending_input_region: Option<InputRegion> = .None
+    pub pending_buffer_scale: Option<i32> = .None
+    pub pending_viewport: Option<ViewportState> = .None
     pub committed_buffer: Option<BufferRef> = .None
     /// Grows by one with every applied commit that changed what this surface shows.
     pub damage_seq: u64 = 0
@@ -209,6 +233,8 @@ pub struct SurfaceState {
     pub frame_callbacks: Vec<u32> = []
     pub window_geometry: Option<Rect> = .None
     pub input_region: InputRegion = .Infinite
+    pub buffer_scale: i32 = 1
+    pub viewport: ViewportState = ViewportState {}
     pub subsurfaces_below: Vec<SurfaceId> = []
     pub subsurfaces_above: Vec<SurfaceId> = []
     /// The stacking the next commit applies.
@@ -256,6 +282,8 @@ pub struct RenderLayer {
     pub buffer: BufferRef
     pub x: i32
     pub y: i32
+    pub scale: i32 = 1
+    pub viewport: ViewportState = ViewportState {}
 }
 
 /// Serials wrap: one is newer than another when it is less than this far ahead.
@@ -382,6 +410,77 @@ pub fn SurfaceTable.add_frame_callback(mut t: SurfaceTable, id: SurfaceId, callb
 pub fn SurfaceTable.set_input_region(mut t: SurfaceTable, id: SurfaceId, area: InputRegion) fails { SurfaceError } {
     let at = t.index_of(id)?
     t.surfaces[at].pending_input_region = .Some(area.clone())
+}
+
+/// Sets how many buffer pixels, along each side, one surface unit takes from the next commit on.
+pub fn SurfaceTable.set_buffer_scale(mut t: SurfaceTable, surface: SurfaceId, scale: i32) fails { SurfaceError } {
+    let at = t.index_of(surface)?
+    if scale <= 0 {
+        fail .InvalidGeometry
+    }
+    t.surfaces[at].pending_buffer_scale = .Some(scale)
+}
+
+/// Sets the crop and the size of the surface from the next commit on; `ViewportState {}` removes both. It
+/// replaces the whole viewport: to change one half, start from [[surface_latest_viewport]].
+pub fn SurfaceTable.set_viewport(mut t: SurfaceTable, surface: SurfaceId, viewport: ViewportState) fails { SurfaceError } {
+    let at = t.index_of(surface)?
+    let v = viewport
+    let bad_source = v.has_source && (v.src_x.raw < 0 || v.src_y.raw < 0 || v.src_w.raw <= 0 || v.src_h.raw <= 0)
+    if bad_source || (v.has_dest && (v.dst_w <= 0 || v.dst_h <= 0)) {
+        fail .InvalidGeometry
+    }
+    t.surfaces[at].pending_viewport = .Some(viewport)
+}
+
+/// The viewport as last requested, whether or not a commit has applied it.
+pub fn surface_latest_viewport(s: SurfaceState) -> ViewportState {
+    if s.pending_viewport is .Some(viewport) {
+        return viewport
+    }
+    if s.cached is .Some(change) && change.viewport is .Some(viewport) {
+        return viewport
+    }
+    s.viewport
+}
+
+/// The size of a surface showing a buffer of `buffer_w` by `buffer_h` pixels, in its own coordinates.
+pub fn surface_extent(state: SurfaceState, buffer_w: u32, buffer_h: u32) -> SurfaceExtent {
+    content_extent(state.buffer_scale, state.viewport, buffer_w, buffer_h)
+}
+
+/// [[surface_extent]] from the two parts of the state it depends on: the viewport's destination if set, else
+/// the size of its source, else the buffer's size divided by the scale.
+pub fn content_extent(scale: i32, viewport: ViewportState, buffer_w: u32, buffer_h: u32) -> SurfaceExtent {
+    if viewport.has_dest {
+        return SurfaceExtent { width: std.num.max(viewport.dst_w, 0).to_u32(), height: std.num.max(viewport.dst_h, 0).to_u32() }
+    }
+    if viewport.has_source {
+        return SurfaceExtent {
+            width: (std.num.max(viewport.src_w.raw, 0) / 256).to_u32(),
+            height: (std.num.max(viewport.src_h.raw, 0) / 256).to_u32(),
+        }
+    }
+    let divisor = std.num.max(scale, 1).to_u32()
+    SurfaceExtent { width: buffer_w / divisor, height: buffer_h / divisor }
+}
+
+/// The buffer, scale and viewport the surface has once its pending commit, and a cached one before it, are
+/// applied; `.None` when it then has no content.
+priv fn surface_next_content(s: SurfaceState) -> Option<(BufferRef, i32, ViewportState)> {
+    let buffer = s.committed_buffer
+    let scale = s.buffer_scale
+    if s.cached is .Some(change) {
+        if change.buffer != .Unchanged {
+            buffer = surface_attached(change.buffer)
+        }
+        scale = change.buffer_scale ?? scale
+    }
+    if s.pending_buffer != .Unchanged {
+        buffer = surface_attached(s.pending_buffer)
+    }
+    let .Some(shown) = buffer else { return .None }
+    .Some((shown, s.pending_buffer_scale ?? scale, surface_latest_viewport(s)))
 }
 
 /// Makes the surface an `xdg_surface`, which must not have a role or a buffer yet.
@@ -534,6 +633,18 @@ pub fn SurfaceTable.toplevel_set_max_size(mut t: SurfaceTable, id: SurfaceId, wi
     }
 }
 
+/// Sets the size the next configure of the window carries; `0` lets the client decide.
+pub fn SurfaceTable.toplevel_set_configured_size(mut t: SurfaceTable, id: SurfaceId, width: i32, height: i32) fails { SurfaceError } {
+    let at = t.toplevel_index(id)?
+    if width < 0 || height < 0 {
+        fail .InvalidGeometry
+    }
+    t.edit_toplevel(at) { mut toplevel =>
+        toplevel.configured_w = width
+        toplevel.configured_h = height
+    }
+}
+
 /// Sets the part of the surface that counts as the window, without shadows, for the next commit.
 pub fn SurfaceTable.xdg_set_window_geometry(mut t: SurfaceTable, id: SurfaceId, rect: Rect) fails { SurfaceError } {
     let at = t.index_of(id)?
@@ -645,7 +756,14 @@ priv fn SurfaceTable.push_layer_steps(t: SurfaceTable, id: SurfaceId, x: i64, y:
         }
     }
     t.push_child_steps(t.surfaces[at].subsurfaces_above, x, y, mut todo)
-    todo.push(.Draw(RenderLayer { surface: id, buffer, x: surface_clamp_i32(x), y: surface_clamp_i32(y) }))
+    todo.push(.Draw(RenderLayer {
+        surface: id,
+        buffer,
+        x: surface_clamp_i32(x),
+        y: surface_clamp_i32(y),
+        scale: t.surfaces[at].buffer_scale,
+        viewport: t.surfaces[at].viewport,
+    }))
     t.push_child_steps(t.surfaces[at].subsurfaces_below, x, y, mut todo)
 }
 
@@ -778,6 +896,8 @@ priv fn SurfaceTable.take_pending(mut t: SurfaceTable, at: u64) -> SurfaceChange
         frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
         window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
         input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
+        buffer_scale: std.mem.replace(mut t.surfaces[at].pending_buffer_scale, .None),
+        viewport: std.mem.replace(mut t.surfaces[at].pending_viewport, .None),
         below: move below,
         above: move above,
     }
@@ -868,8 +988,13 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
         out.released_buffers.push(old)
     }
     s.committed_buffer = buffer
+    let scale = change.buffer_scale ?? s.buffer_scale
+    let viewport = change.viewport ?? s.viewport
+    let resized = scale != s.buffer_scale || viewport != s.viewport
+    s.buffer_scale = scale
+    s.viewport = viewport
 
-    if swapped || (buffer.is_some() && (restacked || !change.damage.is_empty())) {
+    if swapped || (buffer.is_some() && (restacked || resized || !change.damage.is_empty())) {
         s.damage_seq += 1
         s.last_damage = change.damage.clone()
         out.damaged = true
@@ -901,6 +1026,12 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
     }
     if second.input_region.is_some() {
         merged.input_region = second.input_region.clone()
+    }
+    if second.buffer_scale.is_some() {
+        merged.buffer_scale = second.buffer_scale
+    }
+    if second.viewport.is_some() {
+        merged.viewport = second.viewport
     }
     merged.damage.append_copy(second.damage)
     merged.frame_callbacks.append_copy(second.frame_callbacks)

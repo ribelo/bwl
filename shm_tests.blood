@@ -480,6 +480,134 @@ test "a buffer spanning more than one read draws every row" {
     }
 }
 
+priv fn source_of(x: i32, y: i32, width: i32, height: i32) -> ViewportState {
+    ViewportState { has_source: true, src_x: Fixed { raw: x }, src_y: Fixed { raw: y }, src_w: Fixed { raw: width }, src_h: Fixed { raw: height } }
+}
+
+priv fn sized(viewport: ViewportState, width: i32, height: i32) -> ViewportState {
+    ViewportState { has_dest: true, dst_w: width, dst_h: height, ..viewport }
+}
+
+/// The blue channel of every pixel, which numbers the pixels of the scaling tests, or 0 where nothing is drawn.
+priv fn numbers(c: PixelCanvas) -> Vec<u8> {
+    [if c.rgba[i * 4 + 3] == 0 { 0u8 } else { c.rgba[i * 4 + 2] } for i in 0..c.rgba.len() / 4]
+}
+
+test "viewports and scales crop, enlarge and shrink to exact pixels, from descriptors and from bytes" {
+    provide { std.sys.SystemFs, bwl.ScmSys } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        // 4 by 2 pixels numbered from 1, with one pixel of padding a row, which must never show.
+        let data = shm_words([1, 2, 3, 4, 99, 5, 6, 7, 8, 99])
+        let from_fd = s.create_pool_fd(memfd_from_bytes(c"bwl-shm-scaled", data.view_of(), true)?, 40)?
+        let from_bytes = s.create_pool_bytes(data)?
+        let whole = ViewportState {}
+        // Scale, viewport, canvas size, position, and the picture.
+        let cases: Vec<(i32, ViewportState, (u32, u32), (i32, i32), Vec<u8>)> = [
+            // Cropped.
+            (1, source_of(256, 0, 512, 512), (2, 2), (0, 0), [2, 3, 6, 7]),
+            (1, source_of(768, 256, 256, 256), (3, 2), (1, 1), [0, 0, 0, 0, 8, 0]),
+            // Enlarged, whole and cropped, evenly and not.
+            (1, sized(whole, 8, 2), (8, 2), (0, 0), [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8]),
+            (1, sized(source_of(512, 0, 512, 256), 4, 2), (4, 2), (0, 0), [3, 3, 4, 4, 3, 3, 4, 4]),
+            (1, sized(source_of(0, 0, 512, 256), 3, 1), (3, 1), (0, 0), [1, 2, 2]),
+            // Half pixels of the source: 1.5 to 3.5 over four.
+            (1, sized(source_of(384, 0, 512, 256), 4, 1), (4, 1), (0, 0), [2, 3, 3, 4]),
+            // Shrunk: the pixel under each centre.
+            (1, sized(whole, 2, 1), (2, 1), (0, 0), [6, 8]),
+            (1, sized(whole, 1, 2), (1, 2), (0, 0), [3, 7]),
+            // Scale 2, alone, with a source in surface units, and with both.
+            (2, whole, (2, 1), (0, 0), [6, 8]),
+            (2, source_of(256, 0, 256, 256), (1, 1), (0, 0), [8]),
+            (2, sized(source_of(256, 0, 256, 256), 2, 2), (2, 2), (0, 0), [3, 4, 7, 8]),
+            // Clipped on the left and the top, and on the right and the bottom.
+            (1, sized(whole, 8, 4), (4, 2), (-3, -1), [2, 3, 3, 4, 6, 7, 7, 8]),
+            (1, sized(whole, 8, 4), (3, 2), (1, 1), [0, 0, 0, 0, 1, 1]),
+            // A source beyond the buffer is cut, and one outside shows nothing.
+            (1, sized(source_of(768, 0, 25600, 256), 2, 1), (2, 1), (0, 0), [4, 4]),
+            (1, sized(source_of(1024, 0, 256, 256), 2, 1), (2, 1), (0, 0), [0, 0]),
+            // Too small for its scale.
+            (5, whole, (1, 1), (0, 0), [0]),
+        ]
+        for pool in [from_fd, from_bytes] {
+            let buffer = s.create_buffer(pool, 0, 4, 2, 20, 1)?
+            for (scale, viewport, size, at, want) in cases {
+                let item = CompositeItem { buffer, x: at.0, y: at.1, scale, viewport }
+                assert numbers(s.composite_layers(size.0, size.1, [item])?) == want
+            }
+        }
+    }
+}
+
+test "a scaled layer blends its alpha, and layers of other scales keep their own" {
+    provide { std.sys.MemFs, bwl.ScmSys } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        let pool = s.create_pool_bytes(shm_words([0x80400020, 0x00000000, 0xffffffff, 0xff102030]))?
+        let glass = s.create_buffer(pool, 0, 2, 1, 8, 0)?
+        let ground = s.create_buffer(pool, 8, 1, 1, 4, 1)?
+        let dot = s.create_buffer(pool, 12, 1, 1, 4, 0)?
+        let layers: [CompositeItem; 3] = [
+            CompositeItem { buffer: ground, x: 0, y: 0, viewport: sized(ViewportState {}, 4, 2) },
+            CompositeItem { buffer: glass, x: 0, y: 0, viewport: sized(ViewportState {}, 4, 1) },
+            CompositeItem { buffer: dot, x: 4, y: 1 },
+        ]
+        assert s.composite_window_bounds(4, 2, layers)? == (0, 0, 5, 2)
+        let canvas = s.composite_layers(5, 2, layers)?
+        // As the unscaled blend over white has it.
+        assert pixel_at(canvas, 0, 0) == (191, 127, 159, 255) && pixel_at(canvas, 1, 0) == (191, 127, 159, 255)
+        assert pixel_at(canvas, 2, 0) == (255, 255, 255, 255) && pixel_at(canvas, 3, 1) == (255, 255, 255, 255)
+        assert pixel_at(canvas, 4, 0) == (0, 0, 0, 0) && pixel_at(canvas, 4, 1) == (0x10, 0x20, 0x30, 255)
+    }
+}
+
+test "every canvas pixel samples inside the source, in order, whatever the client asks" {
+    verify.property(seed: 47, trials: 2000) { mut t =>
+        let pixels = 1 + t.pick(3000).to_u32()
+        let shown = 1 + t.pick(3000).to_u32()
+        let scale = 1 + t.pick(3).to_i32()
+        let (start, length) = (Fixed { raw: t.pick(900_000).to_i32() }, Fixed { raw: 1 + t.pick(900_000).to_i32() })
+        let side = sample_side(t.pick(4) > 0, start, length, scale, pixels, shown)
+        let ok = side.from + side.length <= pixels.to_u64() * 256
+        if side.length > 0 {
+            let last: u64 = side.from / 256
+            for at in 0..shown.to_u64() {
+                let got = sample_pixel(side, at)
+                ok = ok && got >= last && got * 256 < side.from + side.length
+                ok = ok && got == (side.from + (2 * at + 1) * side.length / (2 * side.shown)) / 256
+                last = got
+            }
+        }
+        ok
+    }
+    // The largest sides there can be.
+    let most = std.i32.MAX.to_u32()
+    let wide = sample_side(false, Fixed { raw: 0 }, Fixed { raw: 0 }, 1, most, most - 1)
+    assert sample_pixel(wide, 0) == 0 && sample_pixel(wide, most.to_u64() - 2) == most.to_u64() - 1
+    let huge = sample_side(true, Fixed { raw: std.i32.MAX }, Fixed { raw: std.i32.MAX }, std.i32.MAX, most, most)
+    assert huge.length == 0
+}
+
+test "shrinking a buffer with enormous rows reads them in parts" {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
+        let s = ShmStore.new()
+        defer ShmStore.close(move s)
+        // One row of 40 million pixels, 160 MB, in a sparse file. The centres of its thirds are marked.
+        let client = memfd_from_bytes(c"bwl-shm-wide", shm_words([0]).view_of(), false)?
+        defer std.os.close_quiet(move client)
+        std.os.ftruncate(mut client, 160_000_000)?
+        for (mark, column) in [(1u32, 6_666_666u64), (2, 20_000_000), (3, 33_333_333)] {
+            assert client.pwrite(shm_words([mark]).view_of(), column * 4)? == 4
+        }
+        let fd = std.sys.Fs.open("/proc/self/fd/${client.borrow().raw_fd()}", .Read)?
+        let pool = s.create_pool_fd(move fd, 160_000_000)?
+        let buffer = s.create_buffer(pool, 0, 40_000_000, 1, 160_000_000, 1)?
+        let before = std.perf.heap_bytes()
+        assert numbers(s.composite_layers(3, 1, [CompositeItem { buffer, x: 0, y: 0, viewport: sized(ViewportState {}, 3, 1) }])?) == [1, 2, 3]
+        assert std.perf.heap_bytes() - before < MAX_READ_BYTES + 4096
+    }
+}
+
 /// Prints the fastest and median of `times`, in nanoseconds. Shown by `blood test --release --show-output`.
 priv fn report_latency(what: str, times: [u64]) needs { std.sys.Stdio } {
     let sorted = times.to_vec()
