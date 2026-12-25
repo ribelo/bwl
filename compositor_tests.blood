@@ -1693,6 +1693,99 @@ test "compositor: text, modifiers and pointer input arrive as the client's versi
     }
 }
 
+/// The whole file behind `raw`, which stays open, as text.
+priv fn peer_text(raw: i32) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let map = {
+        let fd = std.os.from_raw(raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        std.sys.Fs.mmap_shm_ro_fd(fd)?
+    }
+    defer { let _ = (try std.SharedReadMap.close(move map)).ok() }
+    let bytes: Vec<u8> = Vec.filled(map.len(), 0u8)
+    map.copy_out(0, mut bytes)
+    std.text.from_utf8(bytes)?
+}
+
+@timeout(ms: 20000)
+test "compositor: a unicode keymap reaches every keyboard of its client, between the keys around it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, PEER_SEAT, 81) }?
+        let win = peer_toplevel(p, 20, "typed")?
+        peer_buffer(p, c"bwl-comp-typed", 30, 8, 8, 0xffffffff)?
+        let other = peer_connect(path)?
+        defer peer_close(mut other)
+        peer_bind_all(other)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        let window = c.windows()[0].surface_id
+        assert (try c.set_unicode_keymap(window, [0x00e9])) is .Err(.NoCommittedBuffer(_))
+        assert (try c.set_unicode_keymap(SurfaceId { raw: 999 }, [0x00e9])) is .Err(.WindowNotFound(_))
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.inject_key(window, 1, 30, true)?
+        c.inject_key(window, 2, 30, false)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_read(mut other)?
+        assert p.fds.len() == 2 && other.fds.len() == 1
+        p.log.clear()
+
+        // The same key types two characters, one after the other.
+        assert (try c.set_unicode_keymap(window, [0x41])) is .Err(.InvalidInput(_))
+        for codepoints in [[0x00e9u32, 0x1f680], [0x0141, 0x65e5]] {
+            c.set_unicode_keymap(window, codepoints)?
+            c.inject_key(window, 3, UNICODE_KEYCODE_FIRST, true)?
+            c.inject_key(window, 4, UNICODE_KEYCODE_FIRST, false)?
+        }
+        c.set_unicode_keymap(window, [])?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_read(mut other)?
+        assert other.fds.len() == 1
+
+        let (keymap, key) = (bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP, bwl.proto.wayland.WL_KEYBOARD_EVT_KEY)
+        for keyboard in [PEER_KEYBOARD, 81u32] {
+            assert [e.opcode for e in p.log if e.obj == keyboard] == [keymap, key, key, keymap, key, key, keymap]
+        }
+        assert p.log.len() == 14 && p.fds.len() == 8
+        let symbols: Vec<(str, str)> = [("U00E9", "U1F680"), ("U0141", "U65E5")]
+        let at: u64 = 2
+        for want in symbols {
+            for _ in 0..2 {
+                let text = peer_text(p.fds[at])?
+                assert text.ends_with("};\0") && text.find("\0")? == text.len() - 1
+                assert text.contains("<U00> = 191;") && text.contains("<U01> = 192;")
+                assert text.contains("key <U00> { [ ${want.0} ] };") && text.contains("key <U01> { [ ${want.1} ] };")
+                for led in ["Caps Lock", "Num Lock", "Scroll Lock"] {
+                    assert text.contains(" = \"$led\";") && text.contains("indicator \"$led\" {")
+                }
+                at += 1
+            }
+        }
+        assert peer_text(p.fds[6])? == "$MINIMAL_XKB_KEYMAP\0" && peer_text(p.fds[7])? == "$MINIMAL_XKB_KEYMAP\0"
+        // The size announced is the size of the file, NUL and all.
+        assert peer_arg(p, PEER_KEYBOARD, keymap, 0)? == bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+        assert peer_arg(p, PEER_KEYBOARD, keymap, 1)?.to_u64() == MINIMAL_XKB_KEYMAP.len() + 1
+        let r = WireReader.begin(p.log[0].frame, 0, 0)?
+        r.read_u32(p.log[0].frame)?
+        assert r.read_u32(p.log[0].frame)?.to_u64() == peer_text(p.fds[2])?.len()
+    }
+}
+
 @timeout(ms: 20000)
 test "compositor: a wheel names its source from version 5 on and its 120ths from version 8 on" {
     provide {
@@ -2800,5 +2893,58 @@ test "compositor live: foot maps, renders glyphs, echoes an injected key, and le
         assert seen.contains(.WindowUnmapped { surface: window, client: snapshot.client_id })
         assert seen.contains(.ClientDisconnected(snapshot.client_id))
         assert c.windows().is_empty() && c.recs.is_empty() && c.buffers.is_empty() && c.pools.is_empty()
+    }
+}
+
+@timeout(ms: 60000)
+test "compositor live: foot reads any text typed through one key whose keymap changes for every character" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "bwl-test-type")
+        let typed = short_dir_join(dir, "typed")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let argv: Vec<str> = ["foot", "--config", "/dev/null", "--", "sh", "-c", "head -n 1 > '$typed'; sleep 30"]
+        let child = spawn_client(std.path.parent(path)?, "bwl-test-type", argv)?
+        defer std.sys.IoChild.abort(move child)
+        let seen: Vec<CompositorEvent> = []
+        let start = std.sys.Clock.now()
+        while mapped_in(seen).is_empty() && std.sys.Clock.now() - start < 15_000_000_000 {
+            settle(mut c, mut poller, mut seen, 100_000_000)?
+        }
+        settle(mut c, mut poller, mut seen, 5_000_000_000)?
+        let window = mapped_in(seen)[0]
+
+        // All of it is queued at once, so only the order of the events keeps the text in order.
+        let text = "zażółć gęślą jaźń é ß 100 € 日本語 a🚀b"
+        let now: u32 = 1
+        for codepoint in text.chars() {
+            let key = if codepoint >= 0xa0 {
+                c.set_unicode_keymap(window, [codepoint])?
+                UNICODE_KEYCODE_FIRST
+            } else {
+                let .Some(code) = evdev_key_from_name(std.text.from_utf8([codepoint.to_u8()])?) else { fail std.NotFound {} }
+                code
+            }
+            c.inject_key(window, now, key, true)?
+            c.inject_key(window, now + 1, key, false)?
+            now += 2
+        }
+        c.inject_key(window, now, 28, true)?
+        c.inject_key(window, now + 1, 28, false)?
+        let got = ""
+        let asked = std.sys.Clock.now()
+        while got.is_empty() && std.sys.Clock.now() - asked < 10_000_000_000 {
+            settle(mut c, mut poller, mut seen, 50_000_000)?
+            got = std.sys.Fs.read_text(typed)?
+        }
+        std.sys.Stdio.eprintln("foot read: $got")
+        assert got == "$text\n"
     }
 }

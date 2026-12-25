@@ -526,6 +526,53 @@ test "the keymap defines the three lock indicators, their keys and their modifie
     assert lines.filter({ l => l == "virtual_modifiers Alt, Super, NumLock, ScrollLock;" }).len() == 2
 }
 
+test "a unicode keymap is the plain one with a key for each character" {
+    // Latin-1, Polish, the euro sign, CJK, an emoji, and both ends of what is allowed around the surrogates.
+    let cases: Vec<(u32, str)> = [
+        (0x00e9, "U00E9"), (0x0141, "U0141"), (0x017a, "U017A"), (0x20ac, "U20AC"), (0x65e5, "U65E5"), (0x1f680, "U1F680"),
+        (0x00a0, "U00A0"), (0xd7ff, "UD7FF"), (0xe000, "UE000"), (0xffff, "UFFFF"), (0x10000, "U10000"), (0x10ffff, "U10FFFF"),
+    ]
+    let codepoints = [c.0 for c in cases]
+    let lines = xkb_keymap_with_unicode(codepoints)?.split("\n")
+    for i in 0..cases.len() {
+        let name = "U${i / 10}${i % 10}"
+        assert lines.contains("    <$name> = ${191 + i};")
+        assert lines.contains("    key <$name> { [ ${cases[i].1} ] };")
+    }
+    // Without the added lines it is the plain keymap, line for line.
+    let added = lines.filter({ l => l.starts_with("    <U0") || l.starts_with("    <U1") || l.starts_with("    key <U0") || l.starts_with("    key <U1") })
+    assert added.len() == 2 * cases.len()
+    assert [l.clone() for l in lines if !added.contains(l)] == MINIMAL_XKB_KEYMAP.split("\n")
+}
+
+test "a unicode keymap holds none to 64 characters, in keycodes the plain one leaves free" {
+    assert xkb_keymap_with_unicode([])? == MINIMAL_XKB_KEYMAP
+    let most: Vec<u32> = [0x4e00 + i.to_u32() for i in 0..UNICODE_KEYCODE_COUNT]
+    let keymap = xkb_keymap_with_unicode(most)?
+    assert keymap.contains("    <U00> = 191;\n") && keymap.contains("    <U63> = 254;\n")
+    assert keymap.contains("    key <U63> { [ U4E3F ] };\n")
+    for i in 0..UNICODE_KEYCODE_COUNT {
+        assert !MINIMAL_XKB_KEYMAP.contains(" = ${UNICODE_KEYCODE_FIRST + 8 + i.to_u32()};")
+    }
+    most.push(0x00e9)
+    assert (try xkb_keymap_with_unicode(most)) is .Err(.InvalidInput(_))
+}
+
+test "a unicode keymap refuses what is no character or has a key already" {
+    for bad in [0u32, 0x41, 0x7f, 0x9f, 0xd800, 0xdbff, 0xdfff, 0x110000, 0xffff_ffff] {
+        assert (try xkb_keymap_with_unicode([0x00e9, bad])) is .Err(.InvalidInput(_))
+    }
+}
+
+test "the keyboards of a client are its own, until it releases them" {
+    let s = two_clients(.PerClientSpoofed)
+    let out: Vec<SeatAction> = []
+    s.register_keyboard(1, 30, mut out)
+    assert s.keyboards_of(1) == [10, 30] && s.keyboards_of(2) == [10] && s.keyboards_of(3).is_empty()
+    s.unregister_keyboard(1, 10)
+    assert s.keyboards_of(1) == [30] && s.keyboards_of(2) == [10]
+}
+
 test "key names map to evdev codes" {
     let cases: Vec<(str, u32)> = [
         ("Escape", 1), ("1", 2), ("0", 11), ("BackSpace", 14), ("Tab", 15), ("q", 16), ("p", 25), ("Return", 28),

@@ -175,6 +175,11 @@ pub fn SeatState.unregister_keyboard(mut s: SeatState, client_id: u64, keyboard_
     s.keyboards.retain({ k => !k.is(client_id, keyboard_obj) })
 }
 
+/// The `wl_keyboard` objects of a client, in the order it made them.
+pub fn SeatState.keyboards_of(s: SeatState, client_id: u64) -> Vec<u32> {
+    [k.obj for k in s.keyboards if k.client_id == client_id]
+}
+
 /// Adds a `wl_pointer`. If the pointer is already in one of its client's surfaces, the object is
 /// entered at once.
 pub fn SeatState.register_pointer(mut s: SeatState, client_id: u64, pointer_obj: u32, mut out: Vec<SeatAction>) {
@@ -1037,3 +1042,52 @@ xkb_symbols "bwl" {
 };
 };
 """
+
+/// The evdev code of the first key [[xkb_keymap_with_unicode]] defines. [[MINIMAL_XKB_KEYMAP]] has no key
+/// from here to the end of its range.
+pub const UNICODE_KEYCODE_FIRST: u32 = 183
+
+/// Most characters one [[xkb_keymap_with_unicode]] holds: up to XKB keycode 254, below its maximum of 255.
+pub const UNICODE_KEYCODE_COUNT: u64 = 64
+
+priv const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// [[MINIMAL_XKB_KEYMAP]] with one more key for each of `codepoints`: evdev code
+/// `UNICODE_KEYCODE_FIRST + i` types `codepoints[i]`, whatever the Shift state.
+///
+/// Fails with `.InvalidInput` for more than [[UNICODE_KEYCODE_COUNT]] codepoints, and for one that is no
+/// character or lies below U+00A0, where ASCII has keys already and the rest are control characters.
+pub fn xkb_keymap_with_unicode(codepoints: [u32]) -> str fails { CompositorError } {
+    if codepoints.len() > UNICODE_KEYCODE_COUNT {
+        fail .InvalidInput { detail: "${codepoints.len()} codepoints in a keymap of at most $UNICODE_KEYCODE_COUNT" }
+    }
+    if codepoints.is_empty() { return MINIMAL_XKB_KEYMAP.clone() }
+    let keycodes = ""
+    let symbols = ""
+    for i in 0..codepoints.len() {
+        let codepoint = codepoints[i]
+        if codepoint < 0xa0 || codepoint > 0x10ffff || codepoint >= 0xd800 && codepoint <= 0xdfff {
+            fail .InvalidInput { detail: "codepoint $codepoint cannot be typed by a keymap" }
+        }
+        // XKB cuts key names to four characters.
+        let name = "U${i / 10}${i % 10}"
+        keycodes.push("    <$name> = ${UNICODE_KEYCODE_FIRST + 8 + i.to_u32()};\n")
+        symbols.push("    key <$name> { [ ${unicode_keysym(codepoint)} ] };\n")
+    }
+    let first_indicator = "    indicator 1 ="
+    let first_modifier_map = "    modifier_map Shift {"
+    MINIMAL_XKB_KEYMAP
+        .replace(first_indicator, "$keycodes$first_indicator")
+        .replace(first_modifier_map, "$symbols$first_modifier_map")
+}
+
+/// The XKB name of a character's keysym: `U` and at least four upper-case hex digits.
+priv fn unicode_keysym(codepoint: u32) -> str {
+    let digits: u32 = if codepoint > 0xfffff { 6 } else if codepoint > 0xffff { 5 } else { 4 }
+    let name = "U"
+    for i in 0..digits {
+        let digit = (codepoint >> (4 * (digits - 1 - i)) & 15).to_u64()
+        name.push(HEX_DIGITS[digit..digit + 1])
+    }
+    name
+}

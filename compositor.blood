@@ -573,6 +573,28 @@ pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: 
     c.send_actions(actions)
 }
 
+/// Gives every keyboard of the client that owns `surface` a keymap that also types `codepoints`, as
+/// [[xkb_keymap_with_unicode]] lays them out; none restore the plain one.
+///
+/// It takes its place among the injected keys: those sent before mean what the old keymap said, those after
+/// what this one says. Release every key first. A client forgets its modifiers with the old keymap, so
+/// follow with [[Compositor.inject_modifiers]] if any are set. A keyboard made later gets the plain keymap.
+pub fn Compositor.set_unicode_keymap(mut c: Compositor, surface: SurfaceId, codepoints: [u32])
+    needs { SocketIo, ScmSys } fails { CompositorError } {
+    let (client, _) = c.input_target(surface)?
+    let text = std.bytes.of_str(xkb_keymap_with_unicode(codepoints)?)
+    text.push(0)
+    let size = text.len().to_u32()
+    for keyboard in c.seat.keyboards_of(client) {
+        // A file each: the connection closes the descriptor once it is sent.
+        let memfd = memfd_from_bytes(c"bwl-keymap", text, true) catch { e => fail .Io { detail: "$e" } }
+        let fd = std.os.into_raw(move memfd)
+        c.emit(ClientId { raw: client }) { mut w =>
+            try bwl.proto.wayland.encode_wl_keyboard_keymap(mut w, keyboard, bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size)
+        }
+    }
+}
+
 /// Moves the pointer to `(sx, sy)`, seen from the top-left corner of `surface`. The topmost popup or
 /// sub-surface of its window there whose input region holds the point gets the event, in its own coordinates.
 ///
