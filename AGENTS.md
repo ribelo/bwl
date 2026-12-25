@@ -9,7 +9,7 @@ Enter the Nix devShell (provides `blood-nightly` from `sakompella/blood.nix`, `c
 ```sh
 nix develop --accept-flake-config -c blood test
 nix develop --accept-flake-config -c blood check
-nix develop --accept-flake-config -c bash -lc 'blood lint *.blood'
+nix develop --accept-flake-config -c blood lint
 ```
 
 Run memory-scrubbed native tests before finishing a milestone:
