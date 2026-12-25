@@ -2,7 +2,7 @@
 
 Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, code generator, headless `wl_shm` compositor, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Status: **0.0.1 experimental**. Built and tested with Blood `0.0.19` on x86_64 Linux (NixOS).
+Status: **0.0.1 experimental**. Built and tested with Blood `0.0.23` on x86_64 Linux.
 
 ## What works
 
@@ -20,9 +20,32 @@ Status: **0.0.1 experimental**. Built and tested with Blood `0.0.19` on x86_64 L
 - No server-side window decorations (`xdg-decoration`), `wp_viewporter`, or `wp_fractional_scale_v1`.
 - Linux x86_64 only (`c/scm_rights.c` targets Linux 64-bit syscalls/ABI).
 
+## Using `bwl` as a Blood dependency
+
+Add `bwl` to your `package.blood` (only requires `libc` via `c/scm_rights.c` — zero `libwayland`, `wlroots`, or GPU libraries):
+
+```blood
+deps: [
+    Dep {
+        name: "bwl",
+        source: .Git { url: "https://github.com/ribelo/bwl", branch: "main" },
+        allow_ffi: true,
+        caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio],
+    }
+]
+```
+
 ## Development & verification
 
-Requires [Nix](https://nixos.org/) with flakes enabled (devShell provides `blood`, `clang`, `wayland-protocols`, `wayland-utils`, and `foot`):
+With Blood `0.0.23` and `clang` on PATH (no Nix required):
+
+```sh
+blood check
+blood test
+blood lint
+```
+
+Or inside the Nix devShell (provides Blood `0.0.23`, `clang`, `wayland-protocols`, `wayland-utils`, and `foot`):
 
 ```sh
 nix develop --accept-flake-config -c blood check
@@ -33,7 +56,7 @@ nix develop --accept-flake-config -c blood lint
 Run memory-scrubbed native tests:
 
 ```sh
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test --engine native
 ```
 
 ## License
