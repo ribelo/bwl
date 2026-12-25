@@ -1,0 +1,265 @@
+/// Public contracts for `zwp_linux_dmabuf_v1` (v4) in `bwl`.
+///
+/// Standalone `bwl` keeps zero GPU C library dependencies: `DmabufBackend.Disabled` (the default
+/// layer) advertises zero formats so `zwp_linux_dmabuf_v1` is omitted from `wl_registry`. Callers
+/// that want GPU/dmabuf clients wire either `DmabufBackend.Linear` (raw `mmap` +
+/// `DMA_BUF_IOCTL_SYNC`, zero GPU libraries) or an external EGL/GLES/Vulkan readback layer.
+namespace bwl
+
+/// DRM fourcc pixel formats supported for RGBA8 CPU readback.
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241u32
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258u32
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241u32
+pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258u32
+
+/// DRM format modifiers.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0u64
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffffu64
+
+/// `zwp_linux_buffer_params_v1.flags` bit: buffer rows are stored bottom-up.
+pub const DMABUF_FLAG_Y_INVERT: u32 = 1u32
+
+/// One `(format, modifier)` pair advertised in `zwp_linux_dmabuf_v1` / feedback format tables.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct DmabufFormat {
+    pub format: u32
+    pub modifier: u64
+}
+
+/// One plane submitted through `zwp_linux_buffer_params_v1.add`.
+@derive(Copy, std.Eq, std.Show)
+pub struct DmabufPlane {
+    pub fd: i32
+    pub plane_idx: u32
+    pub offset: u32
+    pub stride: u32
+    pub modifier: u64
+}
+
+/// Complete client dmabuf buffer creation request (`create` / `create_immed`).
+@derive(std.Eq, std.Show)
+pub struct DmabufSpec {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub flags: u32
+    pub planes: Vec<DmabufPlane>
+}
+
+/// Opaque handle returned by [[DmabufBackend.import_buffer]].
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct DmabufId {
+    pub raw: u64
+}
+
+/// Why a dmabuf import or readback failed.
+@derive(std.Eq, std.Show)
+pub enum DmabufError {
+    UnsupportedFormat
+    InvalidPlane
+    ImportFailed { detail: str }
+    ReadbackFailed { detail: str }
+}
+
+/// Pluggable dmabuf import and CPU readback backend for headless compositors.
+///
+/// When `supported_formats()` returns an empty list (the default `Disabled` layer), `bwl.Compositor`
+/// does not advertise `zwp_linux_dmabuf_v1` at all.
+pub service DmabufBackend default DmabufBackend.Disabled {
+    /// Linux `dev_t` (`st_rdev`) of the DRM render node for `zwp_linux_dmabuf_feedback_v1.main_device`,
+    /// or `.None` when no render node is configured.
+    fn main_device() -> Option<u64>
+    /// `(format, modifier)` pairs accepted by `import_buffer`. Empty disables the protocol global.
+    fn supported_formats() -> Vec<DmabufFormat>
+    /// Imports a client dmabuf into the backend. The backend must duplicate any fd it retains;
+    /// the caller closes the descriptors in `spec.planes` after `import_buffer` returns.
+    fn import_buffer(spec: DmabufSpec) -> DmabufId fails { DmabufError }
+    /// Reads the imported buffer as tightly packed top-down straight RGBA8 (`width * height * 4` bytes).
+    fn readback_rgba(id: DmabufId, width: u32, height: u32) -> Vec<u8> fails { DmabufError }
+    /// Releases all backend resources associated with `id`.
+    fn release_buffer(id: DmabufId)
+}
+
+/// Default no-op layer: zero GPU dependencies and `zwp_linux_dmabuf_v1` not advertised.
+pub layer DmabufBackend.Disabled: DmabufBackend {
+    fn main_device() -> Option<u64> { .None }
+    fn supported_formats() -> Vec<DmabufFormat> { [] }
+    fn import_buffer(_spec: DmabufSpec) -> DmabufId fails { DmabufError } { fail .UnsupportedFormat }
+    fn readback_rgba(_id: DmabufId, _width: u32, _height: u32) -> Vec<u8> fails { DmabufError } { fail .UnsupportedFormat }
+    fn release_buffer(_id: DmabufId) {}
+}
+
+/// Buffer flags [[DmabufBackend.Linear]] handles; interlaced content is refused.
+priv const LINEAR_FLAGS: u32 = DMABUF_FLAG_Y_INVERT
+
+/// One imported buffer. `fd` is the backend's own duplicate.
+@derive(Copy)
+priv struct LinearBuffer {
+    fd: i32
+    width: u32
+    height: u32
+    format: u32
+    flags: u32
+    offset: u32
+    stride: u32
+}
+
+/// The buffers of one [[DmabufBackend.Linear]]. IDs are never reused.
+priv struct LinearBuffers {
+    live: Map<u64, LinearBuffer>
+    next_id: u64
+}
+
+/// Reads single-plane linear buffers of 32-bit pixels on the CPU, without any GPU library.
+///
+/// `render_node` is the path of the DRM render node clients should allocate on, such as
+/// `/dev/dri/renderD128`. Buffers still imported when the layer goes away are closed with it.
+pub layer DmabufBackend.Linear(render_node: Option<str>): DmabufBackend needs { ScmSys, std.sys.Net } {
+    let buffers: std.sync.Shared<std.sync.Mutex<LinearBuffers>> = std.sync.Shared.new_mutex(LinearBuffers { live: Map.new(), next_id: 1 })
+    defer linear_close_all(buffers)
+
+    fn main_device() -> Option<u64> {
+        match render_node {
+            .Some(path) => device_of(path)
+            .None => .None
+        }
+    }
+    fn supported_formats() -> Vec<DmabufFormat> {
+        [DmabufFormat { format, modifier: DRM_FORMAT_MOD_LINEAR }
+            for format in [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888]]
+    }
+    fn import_buffer(spec: DmabufSpec) -> DmabufId fails { DmabufError } {
+        let buffer = linear_import(spec)?
+        std.sync.Shared.with_mutex(buffers) { mut b =>
+            let id = b.next_id
+            b.next_id += 1
+            b.live.insert(id, buffer)
+            DmabufId { raw: id }
+        }
+    }
+    fn readback_rgba(id: DmabufId, width: u32, height: u32) -> Vec<u8> fails { DmabufError } {
+        let found = std.sync.Shared.with_mutex(buffers) { mut b => b.live.lookup(id.raw) }
+        let .Some(buffer) = found else { fail .ReadbackFailed { detail: "no such buffer" } }
+        if width != buffer.width || height != buffer.height {
+            fail .ReadbackFailed { detail: "the buffer is ${buffer.width}x${buffer.height}, not ${width}x${height}" }
+        }
+        linear_read(buffer)?
+    }
+    fn release_buffer(id: DmabufId) {
+        let found = std.sync.Shared.with_mutex(buffers) { mut b => b.live.remove(id.raw) }
+        if found is .Some(buffer) {
+            std.sys.Net.close_quiet(move std.os.from_raw(buffer.fd))
+        }
+    }
+}
+
+priv fn linear_close_all(buffers: std.sync.Shared<std.sync.Mutex<LinearBuffers>>) needs { std.sys.Net } {
+    let left = std.sync.Shared.with_mutex(buffers) { mut b => std.mem.replace(mut b.live, Map.new()) }
+    for buffer in left.values_view() {
+        std.sys.Net.close_quiet(move std.os.from_raw(buffer.fd))
+    }
+}
+
+/// The `dev_t` of the device node at `path`, or `.None` when there is none.
+priv fn device_of(path: str) -> Option<u64> needs { ScmSys } {
+    provide { std.mem.Arena } {
+        try {
+            let rdev = scm_stat_rdev(std.ffi.CStr.from_str(path)?)?
+            if rdev == 0 { .None } else { .Some(rdev) }
+        } catch {
+            std.Malformed { .. } | std.os.Errno { .. } => .None,
+        }
+    }
+}
+
+/// Checks `spec` and duplicates its descriptor. Its last row is read once, so that a buffer that is too
+/// short, or that the CPU cannot read, is refused now, while the client can still choose another kind.
+priv fn linear_import(spec: DmabufSpec) -> LinearBuffer needs { ScmSys } fails { DmabufError } {
+    let (width, height) = (spec.width.to_u64(), spec.height.to_u64())
+    if !(spec.format is DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 | DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888) {
+        fail .UnsupportedFormat
+    }
+    if width == 0 || height == 0 || width * height > MAX_CANVAS_BYTES / 4 {
+        fail .ImportFailed { detail: "invalid size ${width}x${height}" }
+    }
+    if spec.flags & ~LINEAR_FLAGS != 0 { fail .ImportFailed { detail: "unsupported flags ${spec.flags}" } }
+    if spec.planes.len() != 1 { fail .InvalidPlane }
+    let plane = spec.planes[0]
+    if plane.modifier != DRM_FORMAT_MOD_LINEAR && plane.modifier != DRM_FORMAT_MOD_INVALID { fail .UnsupportedFormat }
+    if plane.plane_idx != 0 || plane.fd < 0 || plane.stride.to_u64() < width * 4 { fail .InvalidPlane }
+    let last = plane.offset.to_u64() + (height - 1) * plane.stride.to_u64()
+    if last > std.u32.MAX.to_u64() { fail .InvalidPlane }
+
+    let probe: Vec<u8> = Vec.filled(width * 4, 0)
+    let fd = try {
+        scm_dmabuf_read_linear(plane.fd, last.to_u32(), plane.stride, spec.width, 1, mut probe)?
+        std.os.into_raw(move scm_dup_cloexec(plane.fd)?)
+    } catch {
+        std.os.Errno { code } => fail .ImportFailed { detail: "${std.sys.io_of(code, "")}" },
+    }
+    LinearBuffer {
+        fd,
+        width: spec.width,
+        height: spec.height,
+        format: spec.format,
+        flags: spec.flags,
+        offset: plane.offset,
+        stride: plane.stride,
+    }
+}
+
+/// The pixels of `b` as [[DmabufBackend.readback_rgba]] returns them.
+priv fn linear_read(b: LinearBuffer) -> Vec<u8> needs { ScmSys } fails { DmabufError } {
+    let row_bytes = b.width.to_u64() * 4
+    let rows = b.height.to_u64()
+    let raw: Vec<u8> = Vec.filled(row_bytes * rows, 0)
+    scm_dmabuf_read_linear(b.fd, b.offset, b.stride, b.width, b.height, mut raw) catch {
+        std.os.Errno { code } => fail .ReadbackFailed { detail: "${std.sys.io_of(code, "")}" },
+    }
+    let rgba: Vec<u8> = Vec.filled(row_bytes * rows, 0)
+    for y in 0..rows {
+        let from = if b.flags & DMABUF_FLAG_Y_INVERT != 0 { rows - 1 - y } else { y }
+        let src = raw.view_range(from * row_bytes, (from + 1) * row_bytes)
+        let dst: [u8] = rgba.slice_mut(y * row_bytes, (y + 1) * row_bytes)
+        match b.format {
+            DRM_FORMAT_XRGB8888 => copy_opaque_row(src, mut dst)
+            DRM_FORMAT_XBGR8888 => opaque_rgba_row(src, mut dst)
+            DRM_FORMAT_ARGB8888 => straight_row(src, mut dst, 2, 0)
+            _ => straight_row(src, mut dst, 0, 2)
+        }
+    }
+    rgba
+}
+
+/// Copies RGBX `src` with every pixel opaque.
+priv fn opaque_rgba_row(src: [u8], mut dst: [u8]) {
+    for px in 0..src.len / 4 {
+        let i = px * 4
+        dst[i] = src[i]
+        dst[i + 1] = src[i + 1]
+        dst[i + 2] = src[i + 2]
+        dst[i + 3] = 255
+    }
+}
+
+/// Turns pixels with premultiplied alpha, as Wayland has them, into straight RGBA. `red` and `blue` are the
+/// positions of those bytes in a pixel of `src`.
+priv fn straight_row(src: [u8], mut dst: [u8], red: u64, blue: u64) {
+    for px in 0..src.len / 4 {
+        let i = px * 4
+        let a = src[i + 3]
+        dst[i] = straight_channel(src[i + red], a)
+        dst[i + 1] = straight_channel(src[i + 1], a)
+        dst[i + 2] = straight_channel(src[i + blue], a)
+        dst[i + 3] = a
+    }
+}
+
+/// One premultiplied channel divided by its alpha. A client may send a colour above its alpha, which is not
+/// valid premultiplied data, hence the clamp.
+priv fn straight_channel(c: u8, a: u8) -> u8 {
+    if a == 255 { return c }
+    if a == 0 { return 0 }
+    let alpha = a.to_u32()
+    std.num.min((c.to_u32() * 255 + alpha / 2) / alpha, 255).to_u8()
+}

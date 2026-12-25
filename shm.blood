@@ -321,27 +321,40 @@ pub fn ShmStore.blit_item(s: ShmStore, item: CompositeItem, mut canvas: PixelCan
     }
     let .Some(b) = s.get_buffer(item.buffer) else { fail .BufferNotFound }
     if canvas.rgba.len() != canvas_bytes(canvas.width, canvas.height) { fail .InvalidDimensions }
-    let extent = content_extent(item.scale, v, b.width, b.height)
-    let (skip_x, at_x, cols) = clip(item.x, extent.width, canvas.width)
-    let (skip_y, at_y, rows) = clip(item.y, extent.height, canvas.height)
-    let across = sample_side(v.has_source, v.src_x, v.src_w, item.scale, b.width, extent.width)
-    let down = sample_side(v.has_source, v.src_y, v.src_h, item.scale, b.height, extent.height)
-    if cols == 0 || rows == 0 || across.length == 0 || down.length == 0 { return }
+    let .Some(p) = place_item(item, b.width, b.height, canvas) else { return }
     let .Some(slot) = s.pool_slots.lookup(b.pool.raw) else { fail .PoolNotFound }
 
-    let columns: Vec<u64> = Vec.with_capacity(cols)
-    for x in 0..cols { columns.push(sample_pixel(across, skip_x + x)) }
-    let line: Vec<u8> = Vec.filled(cols * BYTES_PER_PIXEL, 0)
+    let columns = p.columns()
+    let line: Vec<u8> = Vec.filled(p.cols * BYTES_PER_PIXEL, 0)
     let block: Vec<u8> = []
     let drawn: Option<u64> = .None
-    for y in 0..rows {
-        let row = sample_pixel(down, skip_y + y)
+    for y in 0..p.rows {
+        let row = sample_pixel(p.down, p.skip_y + y)
         // An enlarged row repeats.
         if drawn != .Some(row) {
             read_columns(s.pools[slot], b.offset + row * b.stride.to_u64(), columns, mut block, mut line)?
             drawn = .Some(row)
         }
-        draw_rows(b.format, line, line.len(), line.len(), 1, mut canvas, at_x, at_y + y)
+        draw_rows(b.format, line, line.len(), line.len(), 1, mut canvas, p.at_x, p.at_y + y)
+    }
+}
+
+/// Draws the straight RGBA8 image `rgba` of `width` by `height` pixels, top-down without padding, where and as
+/// [[ShmStore.blit_item]] would draw a `wl_shm` buffer of that size. `item.buffer` is not looked at.
+pub fn PixelCanvas.blit_rgba_item(mut canvas: PixelCanvas, rgba: [u8], width: u32, height: u32, item: CompositeItem) fails { ShmError } {
+    if rgba.len() != canvas_bytes(width, height) || canvas.rgba.len() != canvas_bytes(canvas.width, canvas.height) {
+        fail .InvalidDimensions
+    }
+    let .Some(p) = place_item(item, width, height, canvas) else { return }
+    let columns = p.columns()
+    let line: Vec<u8> = Vec.filled(p.cols * BYTES_PER_PIXEL, 0)
+    let row_bytes = width.to_u64() * BYTES_PER_PIXEL
+    for y in 0..p.rows {
+        let from = sample_pixel(p.down, p.skip_y + y) * row_bytes
+        pick_pixels(rgba[from..from + row_bytes], columns, 0, 0, p.cols, mut line)
+        let to = ((p.at_y + y) * canvas.width.to_u64() + p.at_x) * BYTES_PER_PIXEL
+        let dst: [u8] = canvas.rgba.slice_mut(to, to + line.len())
+        blend_straight_row(line, mut dst)
     }
 }
 
@@ -368,22 +381,42 @@ pub fn ShmStore.composite_window_bounds(
     root_h: u32,
     layers: [CompositeItem],
 ) -> (i32, i32, u32, u32) fails { ShmError } {
-    let left: i32 = 0
-    let top: i32 = 0
-    let right = root_w.to_i64()
-    let bottom = root_h.to_i64()
+    let bounds = root_bounds(root_w, root_h)
     for layer in layers {
         let .Some(b) = s.get_buffer(layer.buffer) else { fail .BufferNotFound }
-        left = std.num.min(left, layer.x)
-        top = std.num.min(top, layer.y)
-        let extent = content_extent(layer.scale, layer.viewport, b.width, b.height)
-        right = std.num.max(right, layer.x.to_i64() + extent.width.to_i64())
-        bottom = std.num.max(bottom, layer.y.to_i64() + extent.height.to_i64())
+        include_layer(mut bounds, layer, b.width, b.height)
     }
-    let w = (right - left.to_i64()).to_u64()
-    let h = (bottom - top.to_i64()).to_u64()
+    bounds_rect(bounds)?
+}
+
+/// The edges of the rectangle [[ShmStore.composite_window_bounds]] looks for.
+@derive(Copy)
+priv struct LayerBounds {
+    left: i32
+    top: i32
+    right: i64
+    bottom: i64
+}
+
+priv fn root_bounds(width: u32, height: u32) -> LayerBounds {
+    LayerBounds { left: 0, top: 0, right: width.to_i64(), bottom: height.to_i64() }
+}
+
+/// Grows `b` to hold `item`, whose buffer is `width` by `height` pixels.
+priv fn include_layer(mut b: LayerBounds, item: CompositeItem, width: u32, height: u32) {
+    let extent = content_extent(item.scale, item.viewport, width, height)
+    b.left = std.num.min(b.left, item.x)
+    b.top = std.num.min(b.top, item.y)
+    b.right = std.num.max(b.right, item.x.to_i64() + extent.width.to_i64())
+    b.bottom = std.num.max(b.bottom, item.y.to_i64() + extent.height.to_i64())
+}
+
+/// `b` as `(x, y, width, height)`.
+priv fn bounds_rect(b: LayerBounds) -> (i32, i32, u32, u32) fails { ShmError } {
+    let w = (b.right - b.left.to_i64()).to_u64()
+    let h = (b.bottom - b.top.to_i64()).to_u64()
     if w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() { fail .InvalidDimensions }
-    (left, top, w.to_u32(), h.to_u32())
+    (b.left, b.top, w.to_u32(), h.to_u32())
 }
 
 priv fn ShmStore.take_id(mut s: ShmStore) -> u64 {
@@ -467,6 +500,37 @@ priv struct Sampling {
     from: u64
     length: u64
     shown: u64
+}
+
+/// Which canvas pixels an item covers, and which pixels of its buffer they show.
+priv struct Placement {
+    skip_x: u64
+    at_x: u64
+    cols: u64
+    skip_y: u64
+    at_y: u64
+    rows: u64
+    across: Sampling
+    down: Sampling
+}
+
+/// Where `item` goes with a buffer of `width` by `height` pixels, or `.None` when nothing of it shows.
+priv fn place_item(item: CompositeItem, width: u32, height: u32, canvas: PixelCanvas) -> Option<Placement> {
+    let v = item.viewport
+    let extent = content_extent(item.scale, v, width, height)
+    let (skip_x, at_x, cols) = clip(item.x, extent.width, canvas.width)
+    let (skip_y, at_y, rows) = clip(item.y, extent.height, canvas.height)
+    let across = sample_side(v.has_source, v.src_x, v.src_w, item.scale, width, extent.width)
+    let down = sample_side(v.has_source, v.src_y, v.src_h, item.scale, height, extent.height)
+    if cols == 0 || rows == 0 || across.length == 0 || down.length == 0 { return .None }
+    .Some(Placement { skip_x, at_x, cols, skip_y, at_y, rows, across, down })
+}
+
+/// The buffer column each covered canvas column shows.
+priv fn Placement.columns(p: Placement) -> Vec<u64> {
+    let columns: Vec<u64> = Vec.with_capacity(p.cols)
+    for x in 0..p.cols { columns.push(sample_pixel(p.across, p.skip_x + x)) }
+    columns
 }
 
 /// The source starts at `start` and is `length` long, both in surface units, or is all `pixels` of the buffer.
@@ -596,6 +660,26 @@ priv fn blend_pixels(src: [u8], mut dst: [u8], from: u64, to: u64) {
         dst[i + 1] = over_channel(src[i + 1], dst[i + 1], under, alpha)
         dst[i + 2] = over_channel(src[i], dst[i + 2], under, alpha)
         dst[i + 3] = ((alpha + 127) / 255).to_u8()
+    }
+}
+
+/// Source-over of straight RGBA `src` onto straight RGBA `dst`.
+priv fn blend_straight_row(src: [u8], mut dst: [u8]) {
+    let i: u64 = 0
+    while i + BYTES_PER_PIXEL <= src.len {
+        let a = src[i + 3].to_u32()
+        if a == 255 {
+            for channel in 0..BYTES_PER_PIXEL { dst[i + channel] = src[i + channel] }
+        } else if a != 0 {
+            let under = dst[i + 3].to_u32() * (255 - a)
+            let alpha = a * 255 + under
+            for channel in 0..3u64 {
+                let sum = src[i + channel].to_u32() * a * 255 + dst[i + channel].to_u32() * under
+                dst[i + channel] = ((sum + alpha / 2) / alpha).to_u8()
+            }
+            dst[i + 3] = ((alpha + 127) / 255).to_u8()
+        }
+        i += BYTES_PER_PIXEL
     }
 }
 

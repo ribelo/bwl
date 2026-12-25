@@ -1,4 +1,4 @@
-/* Thin Linux 64-bit C23 shim for AF_UNIX SCM_RIGHTS fd passing and memfd_create.
+/* Thin Linux 64-bit C23 shim for AF_UNIX SCM_RIGHTS fd passing, memfd_create and linear dmabuf reads.
  * Intentionally avoids system `#include`s so NixOS glibc -> linux-headers symlinks
  * never trigger Blood 0.0.19's external-package include containment check.
  * All ABI constants and struct layouts below match Linux x86_64/aarch64 glibc. */
@@ -34,9 +34,13 @@ enum {
     BWL_SEEK_SET = 0,
     BWL_O_CLOEXEC = 02000000,
     BWL_O_NONBLOCK = 04000,
+    BWL_PROT_READ = 1,
+    BWL_MAP_SHARED = 1,
     BWL_EINTR = 4,
     BWL_EIO = 5,
+    BWL_EAGAIN = 11,
     BWL_EINVAL = 22,
+    BWL_ENOTTY = 25,
     BWL_EMSGSIZE = 90,
 };
 
@@ -63,6 +67,48 @@ struct bwl_cmsghdr {
     int32_t cmsg_type;
 };
 
+/* struct dma_buf_sync of <linux/dma-buf.h>, and its request DMA_BUF_IOCTL_SYNC = _IOW('b', 0, ...). */
+struct bwl_dma_buf_sync {
+    uint64_t flags;
+};
+
+constexpr unsigned long BWL_DMA_BUF_IOCTL_SYNC = 0x40086200ul;
+constexpr uint64_t BWL_DMA_BUF_SYNC_READ = 1u;
+constexpr uint64_t BWL_DMA_BUF_SYNC_START = 0u;
+constexpr uint64_t BWL_DMA_BUF_SYNC_END = 4u;
+
+/* struct stat of <sys/stat.h>; only st_rdev and st_size are used. */
+struct bwl_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+#if defined(__x86_64__)
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t _pad0;
+    uint64_t st_rdev;
+    int64_t st_size;
+    uint8_t _rest[88];
+#elif defined(__aarch64__)
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t _pad0;
+    int64_t st_size;
+    uint8_t _rest[72];
+#else
+#error "bwl c/scm_rights.c knows struct stat only for x86_64 and aarch64"
+#endif
+};
+
+#if defined(__x86_64__)
+static_assert(sizeof(struct bwl_stat) == 144);
+#else
+static_assert(sizeof(struct bwl_stat) == 128);
+#endif
 static_assert(sizeof(struct bwl_iovec) == 16);
 static_assert(sizeof(struct bwl_msghdr) == 56);
 static_assert(sizeof(struct bwl_cmsghdr) == 16);
@@ -79,6 +125,11 @@ extern ssize_t pread(int fd, void *buf, size_t count, int64_t offset);
 extern int pipe2(int pipefd[2], int flags);
 extern int64_t lseek(int fd, int64_t offset, int whence);
 extern int close(int fd);
+extern int ioctl(int fd, unsigned long request, ...);
+extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset);
+extern int munmap(void *addr, size_t length);
+extern int fstat(int fd, struct bwl_stat *st);
+extern int stat(const char *path, struct bwl_stat *st);
 
 static inline size_t bwl_cmsg_align(size_t len) {
     return (len + sizeof(size_t) - 1u) & ~(sizeof(size_t) - 1u);
@@ -392,5 +443,92 @@ int32_t bwl_scm_pipe_nonblock(int32_t *read_fd_out, int32_t *write_fd_out) {
     }
     *read_fd_out = (int32_t)fds[0];
     *write_fd_out = (int32_t)fds[1];
+    return 0;
+}
+
+static int bwl_dma_buf_sync(int fd, uint64_t flags) {
+    struct bwl_dma_buf_sync sync = {.flags = flags};
+    int r;
+    do {
+        r = ioctl(fd, BWL_DMA_BUF_IOCTL_SYNC, &sync);
+    } while (r < 0 && (*__errno_location() == BWL_EINTR || *__errno_location() == BWL_EAGAIN));
+    return r;
+}
+
+/* Copies height rows of width 32-bit pixels, stride bytes apart from offset on, tightly packed into out.
+ *
+ * A dmabuf is mapped between DMA_BUF_IOCTL_SYNC start and end. Its size is fixed, so the mapping cannot
+ * raise SIGBUS. Any other file, such as a memfd in tests, is read with pread instead: its owner may
+ * truncate it at any time, also after the size check. */
+int32_t bwl_scm_dmabuf_read_linear(
+    int32_t fd,
+    uint32_t offset,
+    uint32_t stride,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out,
+    size_t out_len
+) {
+    const uint64_t row_bytes = (uint64_t)width * 4u;
+    /* row_bytes is below 2^34 and height below 2^32, so the products need the checks. */
+    uint64_t total;
+    uint64_t map_end;
+    if (fd < 0 || out == nullptr || width == 0 || height == 0 || stride < row_bytes
+        || __builtin_mul_overflow(row_bytes, (uint64_t)height, &total) || out_len != total
+        || __builtin_mul_overflow((uint64_t)(height - 1u), (uint64_t)stride, &map_end)
+        || __builtin_add_overflow(map_end, (uint64_t)offset + row_bytes, &map_end)
+        || map_end > (uint64_t)__INT64_MAX__) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+
+    struct bwl_stat st;
+    if (fstat(fd, &st) < 0) {
+        return -1;
+    }
+    if (st.st_size > 0 && (uint64_t)st.st_size < map_end) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+
+    if (bwl_dma_buf_sync(fd, BWL_DMA_BUF_SYNC_START | BWL_DMA_BUF_SYNC_READ) < 0) {
+        if (*__errno_location() != BWL_ENOTTY && *__errno_location() != BWL_EINVAL) {
+            return -1;
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            const int64_t from = (int64_t)((uint64_t)offset + (uint64_t)y * stride);
+            if (bwl_scm_pread_exact(fd, out + (size_t)y * row_bytes, row_bytes, from) < 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+
+    void *base = mmap(nullptr, map_end, BWL_PROT_READ, BWL_MAP_SHARED, fd, 0);
+    if ((uintptr_t)base == __UINTPTR_MAX__) {
+        const int saved = *__errno_location();
+        bwl_dma_buf_sync(fd, BWL_DMA_BUF_SYNC_END | BWL_DMA_BUF_SYNC_READ);
+        *__errno_location() = saved;
+        return -1;
+    }
+    const uint8_t *rows = (const uint8_t *)base + offset;
+    for (uint32_t y = 0; y < height; ++y) {
+        bwl_copy(out + (size_t)y * row_bytes, rows + (size_t)y * stride, row_bytes);
+    }
+    munmap(base, map_end);
+    bwl_dma_buf_sync(fd, BWL_DMA_BUF_SYNC_END | BWL_DMA_BUF_SYNC_READ);
+    return 0;
+}
+
+int32_t bwl_scm_stat_rdev(const char *path, uint64_t *rdev_out) {
+    if (path == nullptr || rdev_out == nullptr) {
+        *__errno_location() = BWL_EINVAL;
+        return -1;
+    }
+    struct bwl_stat st;
+    if (stat(path, &st) < 0) {
+        return -1;
+    }
+    *rdev_out = st.st_rdev;
     return 0;
 }

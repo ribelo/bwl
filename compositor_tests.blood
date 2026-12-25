@@ -101,7 +101,7 @@ priv fn peer_read(mut p: TestPeer) -> bool needs { ScmSys } fails { std.os.Errno
 
 /// Lets the compositor handle what was sent and answer it, collecting its events.
 priv fn peer_turn(mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
     let out: Vec<CompositorEvent> = []
     for _ in 0..4 {
         c.step(mut poller, .Some(0), PEER_NOW_MS, mut out)?
@@ -275,7 +275,7 @@ priv fn assert_peer_error(p: TestPeer, object: u32, code: u32) fails { WireError
 test "compositor: globals, bind events and sync reach a client as the protocol orders them" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -341,7 +341,7 @@ test "compositor: globals, bind events and sync reach a client as the protocol o
 test "compositor: two clients are focused at once, share the clipboard, and leave nothing behind" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -439,7 +439,7 @@ test "compositor: two clients are focused at once, share the clipboard, and leav
 test "compositor: sub-surfaces and popups are placed, counted, moved and captured with their window" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -551,7 +551,7 @@ priv fn assert_entered(p: TestPeer, surface: u32, x: i32, y: i32) fails { WireEr
 test "compositor: pointer input aimed at a window reaches the topmost popup or sub-surface there" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -679,7 +679,7 @@ priv fn assert_pointer(p: TestPeer, surface: u32, x: i32, y: i32) fails { WireEr
 
 /// Clicks at `aim` of `window` and asserts that `hit` gets it: a surface and the point in it.
 priv fn assert_click(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, aim: (i32, i32), hit: (u32, i32, i32))
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
     let seen: Vec<CompositorEvent> = []
     let button = bwl.proto.wayland.WL_POINTER_EVT_BUTTON
     let before = peer_count(p, PEER_POINTER, button)
@@ -755,7 +755,7 @@ priv fn peer_commit(p: TestPeer, surface: u32) needs { ScmSys } fails { std.os.E
 test "compositor: clicks pass through what an input region leaves out, from the commit on" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -874,7 +874,7 @@ test "compositor: clicks pass through what an input region leaves out, from the 
 
 /// Moves the pointer and lets the client see it.
 priv fn drag_to(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, x: i32, y: i32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
     let seen: Vec<CompositorEvent> = []
     c.inject_pointer_move(window, 1, Fixed.from_int(x), Fixed.from_int(y))?
     peer_turn(mut c, mut poller, mut seen)?
@@ -883,7 +883,7 @@ priv fn drag_to(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, 
 
 /// Presses or releases a button and lets the client see it.
 priv fn press_at(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, button: u32, pressed: bool, x: i32, y: i32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys }
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend }
     fails { std.sys.IoError, std.os.Errno, WireError, CompositorError, std.NotFound } {
     let seen: Vec<CompositorEvent> = []
     c.inject_pointer_button(window, 1, button, pressed, Fixed.from_int(x), Fixed.from_int(y))?
@@ -897,7 +897,7 @@ priv fn press_at(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer,
 test "compositor: a held button keeps the pointer on its surface until every button is up or the surface goes" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -999,7 +999,7 @@ test "compositor: a held button keeps the pointer on its surface until every but
 test "compositor: a buffer destroyed on screen stays capturable, and a hidden window can be shown again" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1093,7 +1093,7 @@ test "compositor: a buffer destroyed on screen stays capturable, and a hidden wi
 test "compositor: pastes reach a client from the compositor and from another client" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1174,7 +1174,7 @@ test "compositor: pastes reach a client from the compositor and from another cli
 
 /// Lets the compositor run at the time `now_ms`, collecting nothing.
 priv fn peer_turn_at(mut c: Compositor, mut poller: std.sys.Poller, now_ms: u32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
     let out: Vec<CompositorEvent> = []
     for _ in 0..3 { c.step(mut poller, .Some(0), now_ms, mut out)? }
 }
@@ -1198,7 +1198,7 @@ priv fn peer_fired(p: TestPeer, first: u32, end: u32) -> u64 {
 test "compositor: frame callbacks fire at once for the first frame, then at most every interval" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1309,7 +1309,7 @@ priv fn peer_answer_send(sock: i32, source: u32, data: [u8]) -> str
 test "compositor: a client's selection is read whole, and no descriptor of it stays open" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, std.tasks.PoolTasks
+        std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, std.tasks.PoolTasks
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1404,7 +1404,7 @@ priv fn peer_drain(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std
 test "compositor: text, modifiers and pointer input arrive as the client's versions allow" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1471,7 +1471,7 @@ test "compositor: text, modifiers and pointer input arrive as the client's versi
 test "compositor: a wheel names its source from version 5 on and its 120ths from version 8 on" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1526,7 +1526,7 @@ test "compositor: a wheel names its source from version 5 on and its 120ths from
 test "compositor: decorations are always the compositor's, with a configure after each answer" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1638,7 +1638,7 @@ test "compositor: decorations are always the compositor's, with a configure afte
 test "compositor: decorations and tiled states can be turned off, and old clients never see the states" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1666,7 +1666,8 @@ test "compositor: decorations and tiled states can be turned off, and old client
             let win = peer_toplevel(p, 20, "plain")?
             peer_turn(mut c, mut poller, mut seen)?
             assert peer_read(mut p)?
-            assert peer_count(p, PEER_REGISTRY, bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL) == GLOBAL_COUNT.to_u64() - 1
+            // Neither the decoration manager nor the dmabuf global after it.
+            assert peer_count(p, PEER_REGISTRY, bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL) == GLOBAL_COUNT.to_u64() - 2
             let active = bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_ACTIVATED
             assert peer_states(p, 52)? == [active]
             assert peer_states(p, win.toplevel)? == (if tiled { [active, 5, 6, 7, 8] } else { [active] })
@@ -1683,7 +1684,7 @@ test "compositor: decorations and tiled states can be turned off, and old client
 test "compositor: windows are asked to close and to change size" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1771,7 +1772,7 @@ priv fn peer_destination(p: TestPeer, viewport: u32, width: i32, height: i32) ne
 test "compositor: viewports and scales size, capture and aim at each surface on its own" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1878,7 +1879,7 @@ test "compositor: viewports and scales size, capture and aim at each surface on 
 test "compositor: an invalid viewport ends its client with the protocol's error" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -1985,7 +1986,7 @@ test "compositor: an invalid viewport ends its client with the protocol's error"
 test "compositor: a violation ends only its client, names the object, and closes its descriptors" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -2056,6 +2057,351 @@ test "compositor: a violation ends only its client, names the object, and closes
     }
 }
 
+/// The dmabuf global of every peer that binds it.
+priv const PEER_DMABUF: u32 = 16
+
+/// Adds plane `plane` of a new memfd called `name`, holding `words`, to the parameters `params`.
+priv fn peer_plane(p: TestPeer, params: u32, plane: u32, name: std.ffi.CStr, words: [u32], stride: u32)
+    needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    let memfd = memfd_from_bytes(name, shm_words(words), false)?
+    defer std.sys.Net.close_quiet(move memfd)
+    let raw = memfd.borrow().raw_fd()
+    peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_add(mut w, params, raw, plane, 0, stride, 0, 0) }?
+}
+
+/// Creates the parameters `params` and of them buffer `buffer`: `width` by `height` pixels of `words`.
+priv fn peer_dmabuf(p: TestPeer, params: u32, buffer: u32, name: std.ffi.CStr, width: i32, height: i32, words: [u32])
+    needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, params) }?
+    peer_plane(p, params, 0, name, words, (width * 4).to_u32())?
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create_immed(mut w, params, buffer, width, height, DRM_FORMAT_XRGB8888, 0)?
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_destroy(mut w, params)?
+        }
+    }?
+}
+
+/// Whether the registry announced the dmabuf global.
+priv fn peer_sees_dmabuf(p: TestPeer) -> bool fails { WireError } {
+    for e in p.log {
+        if e.obj == PEER_REGISTRY {
+            let r = WireReader.begin(e.frame, 0, 0)?
+            let event = bwl.proto.wayland.decode_wl_registry_event(e.opcode, mut r, e.frame, [])?
+            if event is .Some(.Global { name, interface, version }) && interface == "zwp_linux_dmabuf_v1" {
+                assert name == DMABUF_GLOBAL && version == 4
+                return true
+            }
+        }
+    }
+    false
+}
+
+@timeout(ms: 20000)
+test "compositor: without a dmabuf backend there is no dmabuf global to see or bind" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert !peer_sees_dmabuf(p)?
+        peer_bind(p, DMABUF_GLOBAL, 4, PEER_DMABUF)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !peer_read(mut p)?
+        assert_peer_error(p, PEER_REGISTRY, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: dmabuf formats are told as feedback from version 4 on, and as events before" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.Some("/dev/null"))
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        peer_bind(p, DMABUF_GLOBAL, 4, PEER_DMABUF)?
+        peer_bind(p, DMABUF_GLOBAL, 3, 17)?
+        peer_bind(p, DMABUF_GLOBAL, 1, 18)?
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_get_default_feedback(mut w, PEER_DMABUF, 40)?
+                bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 20)?
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_get_surface_feedback(mut w, PEER_DMABUF, 41, 20)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_sees_dmabuf(p)?
+
+        let (format, modifier) = (bwl.proto.linux_dmabuf_v1.ZWP_LINUX_DMABUF_V1_EVT_FORMAT, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_DMABUF_V1_EVT_MODIFIER)
+        assert peer_count(p, PEER_DMABUF, format) == 0 && peer_count(p, PEER_DMABUF, modifier) == 0
+        assert peer_count(p, 17, format) == 4 && peer_count(p, 17, modifier) == 4
+        assert peer_count(p, 18, format) == 4 && peer_count(p, 18, modifier) == 0
+        assert peer_arg(p, 17, modifier, 0)? == DRM_FORMAT_XBGR8888
+        assert peer_arg(p, 17, modifier, 1)? == 0 && peer_arg(p, 17, modifier, 2)? == 0
+
+        // After the keymap, each feedback brought a table of its own.
+        assert p.fds.len() == 3
+        for feedback in [40u32, 41] {
+            let table_fd = p.fds[(feedback - 39).to_u64()]
+            let got: Vec<bwl.proto.linux_dmabuf_v1.ZwpLinuxDmabufFeedbackV1Event> = []
+            for e in p.log {
+                if e.obj != feedback { continue }
+                let r = WireReader.begin(e.frame, 0, 0)?
+                let event = bwl.proto.linux_dmabuf_v1.decode_zwp_linux_dmabuf_feedback_v1_event(e.opcode, mut r, e.frame, [table_fd])?
+                let .Some(known) = event else { fail std.NotFound {} }
+                got.push(move known)
+            }
+            // Major 1, minor 3.
+            let device: Vec<u8> = [3, 1, 0, 0, 0, 0, 0, 0]
+            assert got == [
+                .FormatTable { fd: table_fd, size: 64 },
+                .MainDevice { device: device.clone() },
+                .TrancheTargetDevice { device: device.clone() },
+                .TrancheFormats { indices: [0, 0, 1, 0, 2, 0, 3, 0] },
+                .TrancheDone,
+                .Done,
+            ]
+            let table: [u8; 64] = [0; 64]
+            scm_pread_exact(table_fd, mut table, 0)?
+            let wanted = shm_words([
+                DRM_FORMAT_ARGB8888, 0, 0, 0, DRM_FORMAT_XRGB8888, 0, 0, 0, DRM_FORMAT_ABGR8888, 0, 0, 0, DRM_FORMAT_XBGR8888, 0, 0, 0,
+            ])
+            assert std.bytes.eq(table, wanted)
+            // Sealed, and no longer than that.
+            assert (try scm_pwrite_exact(table_fd, [1], 0)).is_err() && (try scm_pread_exact(table_fd, mut table, 1)).is_err()
+        }
+
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_destroy(mut w, 40)?
+                bwl.proto.wayland.encode_wl_surface_destroy(mut w, 20)?
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_destroy(mut w, 41)?
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_destroy(mut w, PEER_DMABUF)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_arg(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_DELETE_ID, 0)? == PEER_DMABUF
+        // Version 3 has no feedback.
+        peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_get_default_feedback(mut w, 17, 42) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !peer_read(mut p)?
+        assert_peer_error(p, 17, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_METHOD)?
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: dmabufs are shown, cropped and captured with wl_shm layers, and go when nothing shows them" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        peer_bind(p, 9, 1, 15)?
+        peer_bind(p, DMABUF_GLOBAL, 4, PEER_DMABUF)?
+        let win = peer_toplevel(p, 20, "gpu")?
+        peer_dmabuf(p, 30, 31, c"bwl-comp-gpu-root", 4, 2, [1, 2, 3, 4, 5, 6, 7, 8])?
+        peer_dmabuf(p, 32, 33, c"bwl-comp-gpu-child", 1, 2, [21, 22])?
+        peer_picture(p, 34, 1, 1, [9])?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let window = c.windows()[0].surface_id
+        assert (c.windows()[0].width, c.windows()[0].height, c.windows()[0].damage_seq) == (4, 2, 1)
+        assert numbers(c.capture_window(window, true)?.canvas) == [1, 2, 3, 4, 5, 6, 7, 8]
+
+        // A wl_shm layer over the dmabuf, and a dmabuf over both that sticks out below.
+        peer_subsurface(p, 50, win.surface, 1, 0)?
+        peer_draw(p, 50, 35)?
+        peer_subsurface(p, 60, win.surface, 3, 1)?
+        peer_draw(p, 60, 33)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].subsurface_count == 2
+        assert c.window_bounds(window, true)? == WindowBounds { origin_x: 0, origin_y: 0, width: 4, height: 3 }
+        assert numbers(c.capture_window(window, true)?.canvas) == [1, 9, 3, 4, 5, 6, 7, 21, 0, 0, 0, 22]
+        assert_click(mut c, mut poller, mut p, window, (3, 2), (60, 0, 1))?
+
+        // The two middle columns of the window's dmabuf, twice as wide.
+        peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 40, win.surface) }?
+        peer_source(p, 40, 1, 0, 2, 2)?
+        peer_destination(p, 40, 4, 2)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert numbers(c.capture_window(window, true)?.canvas) == [2, 9, 3, 3, 6, 6, 7, 21, 0, 0, 0, 22]
+
+        // Destroyed on screen, a dmabuf stays until something else is shown.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 31) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert is_open("bwl-comp-gpu-root")?
+        assert numbers(c.capture_window(window, true)?.canvas)[0] == 2
+        peer_send(p) { mut w => try bwl.proto.viewporter.encode_wp_viewport_destroy(mut w, 40) }?
+        peer_draw(p, win.surface, 35)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !is_open("bwl-comp-gpu-root")?
+        assert numbers(c.capture_window(window, true)?.canvas) == [9, 9, 0, 0, 0, 0, 0, 21, 0, 0, 0, 22]
+
+        // One replaced but not destroyed is released to the client, and still the client's to show again.
+        peer_draw(p, 60, 35)?
+        peer_commit(p, win.surface)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 33, bwl.proto.wayland.WL_BUFFER_EVT_RELEASE) == 1 && is_open("bwl-comp-gpu-child")?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 33) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !is_open("bwl-comp-gpu-child")? && c.buffers.len() == 1
+
+        // A client that vanishes takes its buffers and unused planes along.
+        peer_dmabuf(p, 70, 71, c"bwl-comp-gpu-left", 1, 1, [1])?
+        peer_draw(p, win.surface, 71)?
+        peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, 72) }?
+        peer_plane(p, 72, 0, c"bwl-comp-gpu-left", [1], 4)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)? && c.params.len() == 1 && is_open("bwl-comp-gpu-left")?
+        assert numbers(c.capture_window(window, true)?.canvas)[0] == 1
+        assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+        peer_close(mut p)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !is_open("bwl-comp-gpu-left")? && c.buffers.is_empty() && c.params.is_empty()
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: buffer parameters answer create with a server's buffer or a failure, and mistakes with an error" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let created = bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_EVT_CREATED
+        let failed = bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_EVT_FAILED
+        for case in 0..11u32 {
+            let p = peer_connect(path)?
+            defer peer_close(mut p)
+            peer_bind_all(p)?
+            peer_bind(p, DMABUF_GLOBAL, 4, PEER_DMABUF)?
+            peer_send(p) { mut w =>
+                try {
+                    bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, 30)?
+                    bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, 31)?
+                }
+            }?
+            peer_plane(p, 30, if case == 4 { 1 } else { 0 }, c"bwl-comp-params", [0x0a0b0c], 4)?
+            if case != 5 {
+                peer_plane(p, 31, 0, c"bwl-comp-params", [0x0a0b0c], 4)?
+                // One that is dropped unused closes its plane.
+                peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_destroy(mut w, 31) }?
+            }
+            match case {
+                0 => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 30, 1, 1, DRM_FORMAT_XRGB8888, 0) }?
+                // More rows than the file has: a failure to report, or an error when the client did not ask.
+                1 => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 30, 1, 2, DRM_FORMAT_XRGB8888, 0) }?
+                2 => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create_immed(mut w, 30, 40, 1, 2, DRM_FORMAT_XRGB8888, 0) }?
+                3 => peer_send(p) { mut w =>
+                    try {
+                        bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 30, 1, 1, DRM_FORMAT_XRGB8888, 0)?
+                        bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create_immed(mut w, 30, 40, 1, 1, DRM_FORMAT_XRGB8888, 0)?
+                    }
+                }?
+                // Plane 1 without plane 0, and no plane at all.
+                4 => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 30, 1, 1, DRM_FORMAT_XRGB8888, 0) }?
+                5 => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 31, 1, 1, DRM_FORMAT_XRGB8888, 0) }?
+                6 => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 30, 0, 1, DRM_FORMAT_XRGB8888, 0) }?
+                7 => peer_plane(p, 30, 0, c"bwl-comp-params", [1], 4)?
+                8 => peer_plane(p, 30, 4, c"bwl-comp-params", [1], 4)?
+                9 => {
+                    peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 30, 1, 1, DRM_FORMAT_XRGB8888, 0) }?
+                    peer_plane(p, 30, 1, c"bwl-comp-params", [1], 4)?
+                }
+                // An ID in use.
+                _ => peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create_immed(mut w, 30, PEER_SHM, 1, 1, DRM_FORMAT_XRGB8888, 0) }?
+            }
+            // One step takes no more than one message with a descriptor.
+            peer_turn(mut c, mut poller, mut seen)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut p)? == (case < 2)
+            match case {
+                0 => {
+                    let buffer = peer_arg(p, 30, created, 0)?
+                    assert buffer == SERVER_ID_MIN && peer_count(p, 30, failed) == 0 && is_open("bwl-comp-params")?
+                    let win = peer_toplevel(p, 20, "created")?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert peer_read(mut p)?
+                    peer_show(p, win.surface, win.xdg, buffer)?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert c.capture_window(c.windows()[0].surface_id, true)?.canvas == PixelCanvas.new_solid(1, 1, 10, 11, 12, 255)
+                    peer_send(p) { mut w =>
+                        try {
+                            bwl.proto.wayland.encode_wl_surface_attach(mut w, win.surface, .None, 0, 0)?
+                            bwl.proto.wayland.encode_wl_surface_commit(mut w, win.surface)?
+                            bwl.proto.wayland.encode_wl_buffer_destroy(mut w, buffer)?
+                        }
+                    }?
+                    peer_turn(mut c, mut poller, mut seen)?
+                    assert peer_read(mut p)?
+                }
+                1 => {
+                    assert peer_count(p, 30, failed) == 1 && peer_count(p, 30, created) == 0
+                }
+                2 => assert_peer_error(p, 30, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER)?
+                3 | 9 => assert_peer_error(p, 30, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED)?
+                4 => assert_peer_error(p, 30, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE)?
+                5 => assert_peer_error(p, 31, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE)?
+                6 => assert_peer_error(p, 30, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS)?
+                7 => assert_peer_error(p, 30, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET)?
+                8 => assert_peer_error(p, 30, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX)?
+                _ => assert_peer_error(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+            }
+            // Whatever happened, no descriptor is left, before the client goes or once it did.
+            if case < 2 { assert !is_open("bwl-comp-params")? }
+            peer_close(mut p)
+            peer_turn(mut c, mut poller, mut seen)?
+            assert !is_open("bwl-comp-params")? && c.buffers.is_empty() && c.params.is_empty()
+        }
+    }
+}
+
 /// Starts `argv` as a Wayland client of `display` in the runtime directory `dir`.
 priv fn spawn_client(dir: str, display: str, argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("env")
@@ -2070,7 +2416,7 @@ priv fn spawn_client(dir: str, display: str, argv: Vec<str>) -> std.sys.IoChild 
 test "compositor live: wayland-info lists every global and exits 0" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)
@@ -2094,11 +2440,45 @@ test "compositor live: wayland-info lists every global and exits 0" {
         std.sys.Stdio.eprintln("wayland-info: \n$listing")
         assert status is .Some(.Code { code: 0 })
         for name in 1..=GLOBAL_COUNT {
-            if global_at(name) is .Some(global) {
+            if global_at(name) is .Some(global) && name != DMABUF_GLOBAL {
                 assert listing.contains("interface: '${global.0}',")
             }
         }
         assert listing.contains("HEADLESS-1") && listing.contains("1920")
+        assert !listing.contains("zwp_linux_dmabuf_v1")
+    }
+}
+
+@timeout(ms: 30000)
+test "compositor live: wayland-info reads the dmabuf feedback and exits 0" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live,
+        DmabufBackend.Linear(.Some("/dev/dri/renderD128"))
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "bwl-test-info")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let child = spawn_client(std.path.parent(path)?, "bwl-test-info", ["wayland-info", "-i", "zwp_linux_dmabuf_v1"])?
+        defer std.sys.IoChild.abort(move child)
+        let out: Vec<CompositorEvent> = []
+        let start = std.sys.Clock.now()
+        let status: Option<std.sys.Exit> = .None
+        while status is .None && std.sys.Clock.now() - start < 10_000_000_000 {
+            c.step(mut poller, .Some(20_000_000), 0, mut out)?
+            status = child.try_wait()?
+        }
+        let text = std.bytes.Bytes.new()
+        while child.read_stdout_within(mut text, 1_000_000_000)? > 0 {}
+        let listing = text.to_str()?
+        std.sys.Stdio.eprintln("wayland-info: \n$listing")
+        assert status is .Some(.Code { code: 0 })
+        assert listing.contains("interface: 'zwp_linux_dmabuf_v1',")
+        for name in ["'AR24'", "'XR24'", "'AB24'", "'XB24'"] { assert listing.contains(name) }
     }
 }
 
@@ -2116,7 +2496,7 @@ priv fn distinct_colours(canvas: PixelCanvas, limit: u64) -> u64 {
 
 /// Steps until no window changed for a quarter of a second, or `limit_ns` passed.
 priv fn settle(mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<CompositorEvent>, limit_ns: u64)
-    needs { std.sys.Clock, std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
     let out: Vec<CompositorEvent> = []
     let start = std.sys.Clock.now()
     let changed = start
@@ -2135,7 +2515,7 @@ priv fn settle(mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<Comp
 test "compositor live: foot maps, renders glyphs, echoes an injected key, and leaves cleanly" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live
+        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
     } {
         let dir = short_dir_open("c")?
         defer short_dir_close(move dir)

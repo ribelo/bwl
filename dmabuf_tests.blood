@@ -1,0 +1,193 @@
+/// Tests for [[DmabufBackend]]'s layers, with memfds in place of dmabufs, and for drawing what they return.
+namespace bwl
+
+/// A one-plane buffer of `width` by `height` pixels, its first at byte `offset` and its rows `stride` apart.
+priv fn linear_spec(fd: i32, format: u32, width: u32, height: u32, offset: u32, stride: u32) -> DmabufSpec {
+    DmabufSpec {
+        width, height, format, flags: 0,
+        planes: [DmabufPlane { fd, plane_idx: 0, offset, stride, modifier: DRM_FORMAT_MOD_LINEAR }],
+    }
+}
+
+/// A file of four bytes of offset, then two rows of two pixels with four bytes of padding after each. In memory
+/// order, the pixels are opaque, half transparent, transparent with a stray colour, and nearly transparent.
+priv fn padded_pixels() -> Vec<u8> {
+    [
+        99, 99, 99, 99,
+        10, 20, 30, 255, 16, 32, 48, 128, 99, 99, 99, 99,
+        7, 8, 9, 0, 1, 0, 200, 1, 99, 99, 99, 99,
+    ]
+}
+
+test "DmabufBackend.Disabled offers no format and imports nothing" {
+    provide { DmabufBackend.Disabled } {
+        assert DmabufBackend.supported_formats().is_empty() && DmabufBackend.main_device() is .None
+        assert (try DmabufBackend.import_buffer(linear_spec(0, DRM_FORMAT_ARGB8888, 1, 1, 0, 4))) == .Err(.UnsupportedFormat)
+        assert (try DmabufBackend.readback_rgba(DmabufId { raw: 1 }, 1, 1)) == .Err(.UnsupportedFormat)
+        DmabufBackend.release_buffer(DmabufId { raw: 1 })
+    }
+}
+
+test "DmabufBackend.Linear reads all four formats, padded and upside down, as straight RGBA" {
+    provide { std.sys.Net.Live, std.os.Libc, bwl.ScmSys, DmabufBackend.Linear(.None) } {
+        let formats = DmabufBackend.supported_formats()
+        assert [f.format for f in formats] == [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888]
+        assert !formats.any({ f => f.modifier != DRM_FORMAT_MOD_LINEAR })
+        let memfd = memfd_from_bytes(c"bwl-dmabuf-formats-test", padded_pixels(), false)?
+        defer std.os.close_quiet(move memfd)
+        let raw = memfd.borrow().raw_fd()
+        // The two rows of each format.
+        let cases: Vec<(u32, Vec<u8>, Vec<u8>)> = [
+            (DRM_FORMAT_ARGB8888, [30, 20, 10, 255, 96, 64, 32, 128], [0, 0, 0, 0, 255, 0, 255, 1]),
+            (DRM_FORMAT_XRGB8888, [30, 20, 10, 255, 48, 32, 16, 255], [9, 8, 7, 255, 200, 0, 1, 255]),
+            (DRM_FORMAT_ABGR8888, [10, 20, 30, 255, 32, 64, 96, 128], [0, 0, 0, 0, 255, 0, 255, 1]),
+            (DRM_FORMAT_XBGR8888, [10, 20, 30, 255, 16, 32, 48, 255], [7, 8, 9, 255, 1, 0, 200, 255]),
+        ]
+        for (format, top, bottom) in cases {
+            for inverted in [false, true] {
+                let spec = linear_spec(raw, format, 2, 2, 4, 12)
+                // A client that names no modifier means a linear one here.
+                if inverted {
+                    spec.flags = DMABUF_FLAG_Y_INVERT
+                    spec.planes[0].modifier = DRM_FORMAT_MOD_INVALID
+                }
+                let id = DmabufBackend.import_buffer(spec)?
+                let wanted = if inverted { bottom.clone() } else { top.clone() }
+                wanted.append_copy(if inverted { top } else { bottom })
+                assert DmabufBackend.readback_rgba(id, 2, 2)? == wanted
+                assert (try DmabufBackend.readback_rgba(id, 2, 1)) is .Err(.ReadbackFailed(_))
+                DmabufBackend.release_buffer(id)
+                assert (try DmabufBackend.readback_rgba(id, 2, 2)) is .Err(.ReadbackFailed(_))
+            }
+        }
+    }
+}
+
+test "DmabufBackend.Linear refuses what it cannot read, and a file cut short later fails only its readback" {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.os.Libc, bwl.ScmSys, DmabufBackend.Linear(.None) } {
+        let memfd = memfd_from_bytes(c"bwl-dmabuf-refused", padded_pixels(), false)?
+        defer std.os.close_quiet(move memfd)
+        let raw = memfd.borrow().raw_fd()
+        let good = linear_spec(raw, DRM_FORMAT_ARGB8888, 2, 2, 4, 12)
+        let unsupported: Result<DmabufId, DmabufError> = .Err(.UnsupportedFormat)
+        let bad_plane: Result<DmabufId, DmabufError> = .Err(.InvalidPlane)
+        // NV12, and a tiled layout.
+        assert (try DmabufBackend.import_buffer(DmabufSpec { format: 0x3231_564e, ..good.clone() })) == unsupported
+        let tiled = good.clone()
+        tiled.planes[0].modifier = 0x0100_0000_0000_0001
+        assert (try DmabufBackend.import_buffer(tiled)) == unsupported
+        assert (try DmabufBackend.import_buffer(DmabufSpec { planes: [], ..good.clone() })) == bad_plane
+        let two = good.clone()
+        two.planes.push(DmabufPlane { plane_idx: 1, ..good.planes[0] })
+        assert (try DmabufBackend.import_buffer(two)) == bad_plane
+        assert (try DmabufBackend.import_buffer(linear_spec(raw, DRM_FORMAT_ARGB8888, 2, 2, 4, 7))) == bad_plane
+        assert (try DmabufBackend.import_buffer(linear_spec(-1, DRM_FORMAT_ARGB8888, 2, 2, 4, 12))) == bad_plane
+        // The last row would begin beyond 32 bits.
+        assert (try DmabufBackend.import_buffer(linear_spec(raw, DRM_FORMAT_ARGB8888, 1, 3, 0, std.u32.MAX))) == bad_plane
+        let refused = [
+            linear_spec(raw, DRM_FORMAT_ARGB8888, 0, 2, 4, 12),
+            linear_spec(raw, DRM_FORMAT_ARGB8888, 2, 0, 4, 12),
+            linear_spec(raw, DRM_FORMAT_ARGB8888, std.u32.MAX, std.u32.MAX, 0, std.u32.MAX),
+            DmabufSpec { flags: 2, ..good.clone() },
+            // One row, one pixel or one byte of offset more than the file has.
+            linear_spec(raw, DRM_FORMAT_ARGB8888, 2, 3, 4, 12),
+            linear_spec(raw, DRM_FORMAT_ARGB8888, 4, 2, 4, 16),
+            linear_spec(raw, DRM_FORMAT_ARGB8888, 2, 2, 9, 12),
+            linear_spec(raw, DRM_FORMAT_ARGB8888, 2, 2, std.u32.MAX - 12, 12),
+            // No descriptor at all.
+            linear_spec(1_000_000, DRM_FORMAT_ARGB8888, 2, 2, 4, 12),
+        ]
+        for spec in refused {
+            assert (try DmabufBackend.import_buffer(spec)) is .Err(.ImportFailed(_))
+        }
+        // A pipe has no size and no positions to read at.
+        let (read_end, write_end) = scm_pipe_nonblock()?
+        defer std.os.close_quiet(move read_end)
+        defer std.os.close_quiet(move write_end)
+        assert (try DmabufBackend.import_buffer(linear_spec(read_end.borrow().raw_fd(), DRM_FORMAT_ARGB8888, 1, 1, 0, 4))) is .Err(.ImportFailed(_))
+
+        let id = DmabufBackend.import_buffer(good)?
+        std.sys.Fs.close(move std.sys.Fs.open("/proc/self/fd/$raw", std.sys.OpenHow.Truncate)?)?
+        assert (try DmabufBackend.readback_rgba(id, 2, 2)) is .Err(.ReadbackFailed(_))
+    }
+}
+
+test "DmabufBackend.Linear owns its descriptors until release or the end of the layer" {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.os.Libc, bwl.ScmSys } {
+        provide { DmabufBackend.Linear(.None) } {
+            let ids: Vec<DmabufId> = []
+            {
+                let kept = memfd_from_bytes(c"bwl-dmabuf-kept", [1, 2, 3, 255], false)?
+                defer std.os.close_quiet(move kept)
+                let freed = memfd_from_bytes(c"bwl-dmabuf-freed", [4, 5, 6, 255], false)?
+                defer std.os.close_quiet(move freed)
+                ids.push(DmabufBackend.import_buffer(linear_spec(kept.borrow().raw_fd(), DRM_FORMAT_ABGR8888, 1, 1, 0, 4))?)
+                ids.push(DmabufBackend.import_buffer(linear_spec(freed.borrow().raw_fd(), DRM_FORMAT_ABGR8888, 1, 1, 0, 4))?)
+            }
+            assert ids[0] != ids[1] && is_open("bwl-dmabuf-kept")? && is_open("bwl-dmabuf-freed")?
+            assert DmabufBackend.readback_rgba(ids[1], 1, 1)? == [4, 5, 6, 255]
+            DmabufBackend.release_buffer(ids[1])
+            assert !is_open("bwl-dmabuf-freed")?
+            DmabufBackend.release_buffer(ids[1])
+            assert DmabufBackend.readback_rgba(ids[0], 1, 1)? == [1, 2, 3, 255]
+        }
+        assert !is_open("bwl-dmabuf-kept")?
+    }
+}
+
+test "scm_stat_rdev names devices, and DmabufBackend.Linear reports its render node" {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.os.Libc, bwl.ScmSys } {
+        // Major 1, minor 3 everywhere on Linux.
+        assert scm_stat_rdev(c"/dev/null")? == 0x103
+        assert (try scm_stat_rdev(c"/dev/bwl-missing")).is_err()
+        provide { DmabufBackend.Linear(.Some("/dev/null")) } { assert DmabufBackend.main_device() == .Some(0x103) }
+        provide { DmabufBackend.Linear(.Some("/dev/bwl-missing")) } { assert DmabufBackend.main_device() is .None }
+        provide { DmabufBackend.Linear(.Some("/proc/self/maps")) } { assert DmabufBackend.main_device() is .None }
+        if std.sys.Fs.exists("/dev/dri/renderD128")? {
+            // Major 226, minor 128.
+            assert scm_stat_rdev(c"/dev/dri/renderD128")? == 0xe280
+            provide { DmabufBackend.Linear(.Some("/dev/dri/renderD128")) } { assert DmabufBackend.main_device() == .Some(0xe280) }
+        }
+    }
+}
+
+test "PixelCanvas.blit_rgba_item places, crops, scales and blends as ShmStore.blit_item does" {
+    provide { std.sys.SystemFs, std.os.Libc, bwl.ScmSys } {
+        // Four by two pixels, opaque, translucent and transparent; the same ones premultiplied for the store.
+        let words: Vec<u32> = [0xff10_2030, 0x8040_2010, 0, 0xffff_ffff, 0x4000_4000, 0xff00_00ff, 0xc060_0060, 0xff01_0203]
+        let source = shm_words(words)
+        let straight: Vec<u8> = Vec.filled(source.len(), 0)
+        straight_row(source, mut straight, 2, 0)
+        let store = ShmStore.new()
+        defer ShmStore.close(move store)
+        let pool = store.create_pool_bytes(source.clone())?
+        let buffer = store.create_buffer(pool, 0, 4, 2, 16, 0)?
+        let crop = ViewportState { has_source: true, src_x: Fixed.from_int(1), src_w: Fixed.from_int(2), src_h: Fixed.from_int(2) }
+        let items = [
+            CompositeItem { buffer, x: 0, y: 0 },
+            CompositeItem { buffer, x: -1, y: 1 },
+            CompositeItem { buffer, x: 3, y: -1 },
+            CompositeItem { buffer, x: 9, y: 0 },
+            CompositeItem { buffer, x: 0, y: 0, scale: 2 },
+            CompositeItem { buffer, x: 1, y: 0, viewport: crop },
+            CompositeItem { buffer, x: -1, y: -1, viewport: ViewportState { has_dest: true, dst_w: 5, dst_h: 4, ..crop } },
+        ]
+        for item in items {
+            let wanted = PixelCanvas.new_transparent(5, 3)
+            store.blit_item(item, mut wanted)?
+            let canvas = PixelCanvas.new_transparent(5, 3)
+            canvas.blit_rgba_item(straight, 4, 2, item)?
+            assert canvas == wanted
+            // Over white, the straight pixels were rounded once more.
+            let over_wanted = PixelCanvas.new_solid(5, 3, 255, 255, 255, 255)
+            store.blit_item(item, mut over_wanted)?
+            let over = PixelCanvas.new_solid(5, 3, 255, 255, 255, 255)
+            over.blit_rgba_item(straight, 4, 2, item)?
+            for i in 0..over.rgba.len() {
+                assert over.rgba[i].to_i32() - over_wanted.rgba[i].to_i32() is -1 | 0 | 1
+            }
+        }
+        let canvas = PixelCanvas.new_transparent(5, 3)
+        assert (try canvas.blit_rgba_item(straight, 4, 3, items[0])) == .Err(.InvalidDimensions)
+    }
+}

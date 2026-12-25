@@ -1,5 +1,5 @@
 /// The headless Phase 1 compositor: [[Server]], [[ShmStore]], [[SurfaceTable]] and [[SeatState]] behind
-/// ten Wayland globals.
+/// ten Wayland globals, and an eleventh, `zwp_linux_dmabuf_v1`, when [[DmabufBackend]] supports any format.
 ///
 /// The caller loops on [[Compositor.step]] and reads its events; between steps it captures windows and
 /// injects input. Replies and injected input are queued, and the next step sends them.
@@ -13,10 +13,22 @@
 namespace bwl
 
 /// The globals' registry names are their positions here, from 1.
-priv const GLOBAL_COUNT: u32 = 10
+priv const GLOBAL_COUNT: u32 = 11
 
 /// The global only advertised with `CompositorConfig.advertise_ssd`.
 priv const DECORATION_GLOBAL: u32 = 10
+
+/// The global only advertised when [[DmabufBackend]] supports any format.
+priv const DMABUF_GLOBAL: u32 = 11
+
+/// Marks the [[BufferRef]]s of dmabufs. Those of `wl_shm` buffers are the store's IDs, which stay below it.
+priv const DMABUF_REF_BIT: u64 = 0x8000_0000_0000_0000u64
+
+/// Most planes a dmabuf may have.
+priv const MAX_DMABUF_PLANES: u32 = 4
+
+/// Most formats advertised, since the feedback names them by 16-bit index.
+priv const MAX_DMABUF_FORMATS: u64 = 65_536
 
 priv const NS_PER_MS: u64 = 1_000_000
 
@@ -90,6 +102,22 @@ priv struct SurfaceRec {
 priv struct BufferRec {
     client: ClientId
     obj: u32
+    kind: BufferKind
+}
+
+/// Who holds the pixels of a `wl_buffer`.
+@derive(Copy)
+priv enum BufferKind {
+    Shm(BufferId)
+    Dmabuf { id: DmabufId, width: u32, height: u32 }
+}
+
+/// A `zwp_linux_buffer_params_v1`, which owns the descriptors of its planes.
+priv struct ParamsRec {
+    client: ClientId
+    planes: Vec<DmabufPlane>
+    /// Whether a buffer was asked for, which is allowed once.
+    used: bool
 }
 
 @derive(Copy)
@@ -176,6 +204,9 @@ priv enum Request {
     Viewport(bwl.proto.viewporter.WpViewportRequest)
     DecorationManager(bwl.proto.xdg_decoration_v1.ZxdgDecorationManagerV1Request)
     Decoration(bwl.proto.xdg_decoration_v1.ZxdgToplevelDecorationV1Request)
+    Dmabuf(bwl.proto.linux_dmabuf_v1.ZwpLinuxDmabufV1Request)
+    DmabufParams(bwl.proto.linux_dmabuf_v1.ZwpLinuxBufferParamsV1Request)
+    DmabufFeedback(bwl.proto.linux_dmabuf_v1.ZwpLinuxDmabufFeedbackV1Request)
 }
 
 /// One request and what it takes out of the receive buffer.
@@ -198,7 +229,12 @@ pub linear struct Compositor {
     priv slots: Map<u64, u64>
     /// The owner of every pool the client has not destroyed, by `PoolId`.
     priv pools: Map<u64, ClientId>
+    /// Every `wl_buffer` whose pixels are still held, by [[BufferRef]].
     priv buffers: Map<u64, BufferRec>
+    /// What [[DmabufBackend]] offered at the start; without formats there is no dmabuf global.
+    priv dmabuf_formats: Vec<DmabufFormat>
+    priv dmabuf_device: Option<u64>
+    priv params: Map<u64, ParamsRec>
     /// Buffers without a `wl_buffer` whose pixels a surface still uses.
     priv zombies: Vec<u64>
     priv positioners: Map<u64, PositionerRec>
@@ -209,7 +245,7 @@ pub linear struct Compositor {
     priv outputs: Vec<OutputRec>
     priv transfers: Vec<Transfer>
     priv next_transfer: u64
-    /// Tags slots, positioners, regions and data sources.
+    /// Tags slots, positioners, regions, data sources, dmabufs and their parameters.
     priv next_tag: u64
     /// Changes with the selection, so that an offer of an earlier one yields nothing.
     priv selection_gen: u64
@@ -227,8 +263,11 @@ pub linear struct Compositor {
 /// Listens on `path`, an absolute socket path that must not exist yet. Clients reach it with
 /// `WAYLAND_DISPLAY` set to the path, or to its last part when `XDG_RUNTIME_DIR` names its directory.
 pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.Poller) -> Compositor
-    needs { std.sys.Poll, std.sys.Random, SocketIo } fails { std.sys.IoError } {
+    needs { std.sys.Poll, std.sys.Random, SocketIo, DmabufBackend } fails { std.sys.IoError } {
     let server = Server.bind(path, mut poller)?
+    let dmabuf_formats = DmabufBackend.supported_formats()
+    dmabuf_formats.truncate(MAX_DMABUF_FORMATS)
+    let dmabuf_device: Option<u64> = if dmabuf_formats.is_empty() { .None } else { DmabufBackend.main_device() }
     Compositor {
         config: config.clone(),
         server: move server,
@@ -239,6 +278,9 @@ pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.
         slots: Map.new(),
         pools: Map.new(),
         buffers: Map.new(),
+        dmabuf_formats: move dmabuf_formats,
+        dmabuf_device,
+        params: Map.new(),
         zombies: [],
         positioners: Map.new(),
         regions: Map.new(),
@@ -267,7 +309,7 @@ pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.
 /// Fails only when the poller or the listening socket does; the events gathered until then are in `out`,
 /// and calling again is safe.
 pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
     out.clear()
     out.append_move(std.mem.replace(mut c.backlog, []))
     c.turn(mut poller, if out.is_empty() { timeout_ns } else { .Some(0) }, now_ms, mut out)?
@@ -275,7 +317,7 @@ pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns
 
 /// Does the work of [[Compositor.step]], adding the events to `out`.
 priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
     c.now_ms = now_ms
     for surface in std.mem.replace(mut c.frame_queue, []) {
         c.fire_surface_frames(surface)
@@ -302,11 +344,15 @@ priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_n
 }
 
 /// Disconnects every client, releases everything and removes the socket.
-pub fn Compositor.close(move c: Compositor, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo, std.sys.Fs } {
-    let Compositor { server, shm, transfers, .. } = move c
+pub fn Compositor.close(move c: Compositor, mut poller: std.sys.Poller) needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
+    let Compositor { server, shm, transfers, buffers, params, .. } = move c
     for t in transfers {
         end_transfer(mut poller, t.fd)
     }
+    for rec in buffers.values_view() {
+        if rec.kind is .Dmabuf { id, .. } { DmabufBackend.release_buffer(id) }
+    }
+    for rec in params.values_view() { close_planes(rec.planes) }
     server.close(mut poller)
     ShmStore.close(move shm)
     // The caller may have removed it already.
@@ -370,7 +416,7 @@ pub fn Compositor.window_snapshot(c: Compositor, surface: SurfaceId) -> Option<W
 /// surface when one sticks out; `(origin_x, origin_y)` is the canvas's top-left corner seen from the root
 /// surface's, and never positive.
 pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popups: bool) -> CapturedWindow
-    needs { ScmSys } fails { CompositorError } {
+    needs { ScmSys, DmabufBackend } fails { CompositorError } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { fail .WindowNotFound { surface } }
     let (items, bounds) = c.window_items(surface, include_popups)?
     let WindowBounds { origin_x, origin_y, width, height } = bounds
@@ -383,10 +429,24 @@ pub fn Compositor.capture_window(c: Compositor, surface: SurfaceId, include_popu
             item.x -= origin_x
             item.y -= origin_y
         }
-        let canvas = c.shm.composite_layers(width, height, items)?
+        let canvas = PixelCanvas.new_transparent(width, height)
+        for item in items { c.blit_layer(item, mut canvas)? }
         CapturedWindow { surface_id: surface, damage_seq: rec.damage_seq, origin_x, origin_y, canvas: move canvas }
     } catch {
         e => fail CompositorError.Shm { detail: "$e" },
+    }
+}
+
+/// Draws one layer of [[Compositor.window_items]], whoever holds its pixels.
+priv fn Compositor.blit_layer(c: Compositor, item: CompositeItem, mut canvas: PixelCanvas)
+    needs { ScmSys, DmabufBackend } fails { ShmError } {
+    let .Some(rec) = c.buffers.lookup(item.buffer.raw) else { fail .BufferNotFound }
+    match rec.kind {
+        .Shm(buffer) => c.shm.blit_item(CompositeItem { buffer, ..item }, mut canvas)?
+        .Dmabuf { id, width, height } => {
+            let rgba = DmabufBackend.readback_rgba(id, width, height) catch { e => fail .MapFailed { detail: "dmabuf: $e" } }
+            canvas.blit_rgba_item(rgba, width, height, item)?
+        }
     }
 }
 
@@ -396,31 +456,48 @@ pub fn Compositor.window_bounds(c: Compositor, surface: SurfaceId, include_popup
     c.window_items(surface, include_popups)?.1
 }
 
-/// The layers of a toplevel, bottom first and placed from its root's corner, and their bounds.
+/// The layers of a toplevel, bottom first and placed from its root's corner, and their bounds. Each one's
+/// `buffer` is its [[BufferRef]], which for a dmabuf the store does not know.
 priv fn Compositor.window_items(c: Compositor, surface: SurfaceId, include_popups: bool) -> (Vec<CompositeItem>, WindowBounds)
     fails { CompositorError } {
     let .Some(state) = c.surfaces.get_view(surface) else { fail .WindowNotFound { surface } }
     if state.toplevel is .None { fail .WindowNotFound { surface } }
     let .Some(root) = state.committed_buffer else { fail .NoCommittedBuffer { surface } }
-    let .Some(root_buffer) = c.shm.get_buffer(BufferId { raw: root.raw }) else { fail .NoCommittedBuffer { surface } }
-    let extent = surface_extent(state, root_buffer.width, root_buffer.height)
+    let .Some((root_w, root_h)) = c.buffer_size(root) else { fail .NoCommittedBuffer { surface } }
+    let extent = surface_extent(state, root_w, root_h)
+    let bounds = root_bounds(extent.width, extent.height)
     let items: Vec<CompositeItem> = []
     for layer in c.surfaces.collect_window_layers(surface) {
         if include_popups || !c.is_in_popup(layer.surface) {
-            items.push(CompositeItem {
+            let item = CompositeItem {
                 buffer: BufferId { raw: layer.buffer.raw },
                 x: layer.x,
                 y: layer.y,
                 scale: layer.scale,
                 viewport: layer.viewport,
-            })
+            }
+            let .Some((buffer_w, buffer_h)) = c.buffer_size(layer.buffer) else { fail .NoCommittedBuffer { surface: layer.surface } }
+            include_layer(mut bounds, item, buffer_w, buffer_h)
+            items.push(item)
         }
     }
     try {
-        let (origin_x, origin_y, width, height) = c.shm.composite_window_bounds(extent.width, extent.height, items)?
+        let (origin_x, origin_y, width, height) = bounds_rect(bounds)?
         (move items, WindowBounds { origin_x, origin_y, width, height })
     } catch {
         e => fail CompositorError.Shm { detail: "$e" },
+    }
+}
+
+/// The pixels across and down `buffer`, or `.None` when it is gone.
+priv fn Compositor.buffer_size(c: Compositor, buffer: BufferRef) -> Option<(u32, u32)> {
+    let .Some(rec) = c.buffers.lookup(buffer.raw) else { return .None }
+    match rec.kind {
+        .Shm(id) => match c.shm.get_buffer(id) {
+            .Some(found) => .Some((found.width, found.height))
+            .None => .None
+        }
+        .Dmabuf { width, height, .. } => .Some((width, height))
     }
 }
 
@@ -538,7 +615,7 @@ pub fn Compositor.get_clipboard(c: Compositor, mime: str) -> Option<view Vec<u8>
 /// arrived by then is the result, so a slow client's may be cut short, as may one of over 16 MiB. The
 /// compositor goes on serving its clients meanwhile. The next step reports what happened.
 pub fn Compositor.read_client_clipboard(mut c: Compositor, mut poller: std.sys.Poller, mime: str, timeout_ms: u32) -> Option<std.bytes.Bytes>
-    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo } fails { CompositorError } {
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend } fails { CompositorError } {
     let .Some(source) = c.seat.client_selection() else {
         let .Some(held) = c.get_clipboard(mime) else { return .None }
         return .Some(std.bytes.Bytes.from_vec(held.to_owned()))
@@ -563,7 +640,7 @@ pub fn Compositor.read_client_clipboard(mut c: Compositor, mut poller: std.sys.P
 /// Reads `pipe` until its writers are gone, `timeout_ms` passed or [[MAX_CLIPBOARD_READ]] is reached, taking
 /// turns with the clients.
 priv fn Compositor.collect_pipe(mut c: Compositor, mut poller: std.sys.Poller, pipe: std.os.Fd, timeout_ms: u32) -> std.bytes.Bytes
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo } fails { std.sys.IoError } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend } fails { std.sys.IoError } {
     // Waiting apart from `poller` keeps a ready descriptor of the caller's from turning this into a busy loop.
     let idle = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut idle) ?? () }
@@ -629,6 +706,7 @@ priv fn global_at(name: u32) -> Option<(str, u32)> {
         8 => .Some((bwl.proto.text_input_v3.ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE, 1))
         9 => .Some((bwl.proto.viewporter.WP_VIEWPORTER_INTERFACE, 1))
         DECORATION_GLOBAL => .Some((bwl.proto.xdg_decoration_v1.ZXDG_DECORATION_MANAGER_V1_INTERFACE, 1))
+        DMABUF_GLOBAL => .Some((bwl.proto.linux_dmabuf_v1.ZWP_LINUX_DMABUF_V1_INTERFACE, 4))
         _ => .None
     }
 }
@@ -636,6 +714,7 @@ priv fn global_at(name: u32) -> Option<(str, u32)> {
 /// [[global_at]] of the globals this compositor advertises.
 priv fn Compositor.global(c: Compositor, name: u32) -> Option<(str, u32)> {
     if name == DECORATION_GLOBAL && !c.config.advertise_ssd { return .None }
+    if name == DMABUF_GLOBAL && c.dmabuf_formats.is_empty() { return .None }
     global_at(name)
 }
 
@@ -708,13 +787,19 @@ priv fn decode_request(interface: str, opcode: u16, mut r: WireReader, data: [u8
             (bwl.proto.xdg_decoration_v1.decode_zxdg_decoration_manager_v1_request(opcode, mut r, data, fds)?).map { move q => Request.DecorationManager(q) }
         "zxdg_toplevel_decoration_v1" =>
             (bwl.proto.xdg_decoration_v1.decode_zxdg_toplevel_decoration_v1_request(opcode, mut r, data, fds)?).map { move q => Request.Decoration(q) }
+        "zwp_linux_dmabuf_v1" =>
+            (bwl.proto.linux_dmabuf_v1.decode_zwp_linux_dmabuf_v1_request(opcode, mut r, data, fds)?).map { move q => Request.Dmabuf(q) }
+        "zwp_linux_buffer_params_v1" =>
+            (bwl.proto.linux_dmabuf_v1.decode_zwp_linux_buffer_params_v1_request(opcode, mut r, data, fds)?).map { move q => Request.DmabufParams(q) }
+        "zwp_linux_dmabuf_feedback_v1" =>
+            (bwl.proto.linux_dmabuf_v1.decode_zwp_linux_dmabuf_feedback_v1_request(opcode, mut r, data, fds)?).map { move q => Request.DmabufFeedback(q) }
         _ => .None
     }
 }
 
 /// Handles every message `client` has buffered, until none is left or one is a violation.
 priv fn Compositor.pump_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
     while c.server.next_message(client) is .Some(header) {
         if (try c.handle_message(mut poller, client, header, mut out)) is .Err(e) {
             c.server.send_protocol_error(mut poller, client, e.object, e.code, e.message)
@@ -723,7 +808,7 @@ priv fn Compositor.pump_client(mut c: Compositor, mut poller: std.sys.Poller, cl
 }
 
 priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, header: WireHeader, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { Fault } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { Fault } {
     let (at, message) = {
         let .Some(conn) = c.server.client_view(client) else { return }
         let .Some(entry) = conn.objects.get_view(header.object_id) else { fail bad_object(header.object_id) }
@@ -775,6 +860,10 @@ priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller,
         .Viewport(q) => c.on_viewport(at, q)?
         .DecorationManager(q) => c.on_decoration_manager(at, q)?
         .Decoration(q) => c.on_decoration(at, q)?
+        .Dmabuf(q) => c.on_dmabuf(at, q)?
+        .DmabufParams(q) => c.on_dmabuf_params(at, q)?
+        // What it was told does not change, so there is nothing to stop.
+        .DmabufFeedback(.Destroy) => c.drop_object(at)
     }
 }
 
@@ -917,6 +1006,10 @@ priv fn Compositor.bind_global(mut c: Compositor, at: Target, name: u32, id: Unt
             let config = c.config.clone()
             c.emit(client) { mut w => try put_output(mut w, obj, version, config) }
         }
+        "zwp_linux_dmabuf_v1" => if version < 4 {
+            let formats = c.dmabuf_formats.clone()
+            c.emit(client) { mut w => try put_dmabuf_formats(mut w, obj, version, formats) }
+        }
         _ => ()
     }
 }
@@ -1018,7 +1111,7 @@ priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayla
             let made = try c.shm.create_buffer(pool, offset, width, height, stride, format)
             match made {
                 .Ok(buffer) => {
-                    c.buffers.insert(buffer.raw, BufferRec { client: at.client, obj: id })
+                    c.buffers.insert(buffer.raw, BufferRec { client: at.client, obj: id, kind: .Shm(buffer) })
                     c.add_object(at.client, id, bwl.proto.wayland.WL_BUFFER_INTERFACE, 1, buffer.raw)?
                 }
                 .Err(.InvalidFormat(raw)) => fail fault(at.object, bwl.proto.wayland.WL_SHM_ERROR_INVALID_FORMAT, "invalid format $raw")
@@ -1041,9 +1134,11 @@ priv fn Compositor.on_shm_pool(mut c: Compositor, at: Target, q: bwl.proto.wayla
 
 /// Handles `wl_buffer.destroy`. The pixels stay for as long as a surface uses them, so a window whose
 /// client destroys buffers early can still be captured.
-priv fn Compositor.destroy_buffer(mut c: Compositor, at: Target) needs { std.sys.Fs } {
-    c.buffers.insert(at.tag, BufferRec { client: at.client, obj: 0 })
-    c.zombies.push(at.tag)
+priv fn Compositor.destroy_buffer(mut c: Compositor, at: Target) needs { std.sys.Fs, DmabufBackend } {
+    if c.buffers.lookup(at.tag) is .Some(rec) {
+        c.buffers.insert(at.tag, BufferRec { obj: 0, ..rec })
+        c.zombies.push(at.tag)
+    }
     c.drop_object(at)
     c.reap_buffers()
 }
@@ -1070,7 +1165,7 @@ priv fn Compositor.is_buffer_pending(c: Compositor, buffer: BufferRef) -> bool {
 }
 
 /// Frees the destroyed buffers that no surface uses any more.
-priv fn Compositor.reap_buffers(mut c: Compositor) needs { std.sys.Fs } {
+priv fn Compositor.reap_buffers(mut c: Compositor) needs { std.sys.Fs, DmabufBackend } {
     if c.zombies.is_empty() { return }
     let waiting = std.mem.replace(mut c.zombies, [])
     for raw in waiting {
@@ -1083,14 +1178,190 @@ priv fn Compositor.reap_buffers(mut c: Compositor) needs { std.sys.Fs } {
     }
 }
 
-priv fn Compositor.free_buffer(mut c: Compositor, raw: u64) needs { std.sys.Fs } {
-    c.buffers.remove(raw)
-    // Fails only for an unknown buffer.
-    let _ = (try c.shm.destroy_buffer(BufferId { raw })).ok()
+priv fn Compositor.free_buffer(mut c: Compositor, raw: u64) needs { std.sys.Fs, DmabufBackend } {
+    let .Some(rec) = c.buffers.remove(raw) else { return }
+    match rec.kind {
+        .Shm(id) => {
+            // Fails only for an unknown buffer.
+            let _ = (try c.shm.destroy_buffer(id)).ok()
+        }
+        .Dmabuf { id, .. } => DmabufBackend.release_buffer(id)
+    }
+}
+
+/// Lists `formats` as versions 1 to 3 do: each format once, and from version 3 on with its modifiers.
+priv fn put_dmabuf_formats(mut w: WireWriter, obj: u32, version: u32, formats: Vec<DmabufFormat>) fails { WireError } {
+    let listed: Vec<u32> = []
+    for f in formats {
+        if !listed.contains(f.format) {
+            listed.push(f.format)
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_format(mut w, obj, f.format)?
+        }
+        if version >= 3 {
+            let (hi, lo) = ((f.modifier >> 32).to_u32(), (f.modifier & 0xffff_ffff).to_u32())
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_modifier(mut w, obj, f.format, hi, lo)?
+        }
+    }
+}
+
+priv fn Compositor.on_dmabuf(mut c: Compositor, at: Target, q: bwl.proto.linux_dmabuf_v1.ZwpLinuxDmabufV1Request)
+    needs { SocketIo, ScmSys } fails { Fault } {
+    match q {
+        .Destroy => c.drop_object(at)
+        .CreateParams(id) => {
+            let tag = c.take_tag()
+            c.add_object(at.client, id, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_INTERFACE, at.version, tag)?
+            c.params.insert(tag, ParamsRec { client: at.client, planes: [], used: false })
+        }
+        .GetDefaultFeedback(id) => c.send_feedback(at, id)?
+        // Nothing is scanned out, so what suits one surface suits all.
+        .GetSurfaceFeedback { id, surface } => {
+            c.surface_arg(at.client, surface)?
+            c.send_feedback(at, id)?
+        }
+    }
+}
+
+/// Creates the feedback object `id` and sends it all there is to say: one tranche of every format.
+priv fn Compositor.send_feedback(mut c: Compositor, at: Target, id: u32) needs { SocketIo, ScmSys } fails { Fault } {
+    if at.version < 4 { fail bad_method(at) }
+    c.add_object(at.client, id, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_DMABUF_FEEDBACK_V1_INTERFACE, at.version, 0)?
+    let table = std.bytes.Bytes.new()
+    let indices = std.bytes.Bytes.new()
+    for i in 0..c.dmabuf_formats.len() {
+        let f = c.dmabuf_formats[i]
+        table.push_u32_le(f.format)
+        table.push_u32_le(0)
+        table.push_u64_le(f.modifier)
+        indices.push_u16_le(i.to_u16())
+    }
+    let device = std.bytes.Bytes.new()
+    device.push_u64_le(c.dmabuf_device ?? 0)
+    let made = try memfd_from_bytes(c"bwl-dmabuf-formats", table, true)
+    let fd = match move made {
+        .Ok(memfd) => std.os.into_raw(move memfd)
+        .Err(_) => fail fault(WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY, "no format table")
+    }
+    let size = table.len().to_u32()
+    c.emit(at.client) { mut w =>
+        try {
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_format_table(mut w, id, fd, size)?
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_main_device(mut w, id, device)?
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_tranche_target_device(mut w, id, device)?
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_tranche_formats(mut w, id, indices)?
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_tranche_done(mut w, id)?
+            bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_feedback_v1_done(mut w, id)?
+        }
+    }
+}
+
+priv fn Compositor.on_dmabuf_params(mut c: Compositor, at: Target, q: bwl.proto.linux_dmabuf_v1.ZwpLinuxBufferParamsV1Request)
+    needs { SocketIo, DmabufBackend } fails { Fault } {
+    match q {
+        .Destroy => {
+            if c.params.remove(at.tag) is .Some(rec) { close_planes(rec.planes) }
+            c.drop_object(at)
+        }
+        .Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
+            let modifier = modifier_hi.to_u64() << 32 | modifier_lo.to_u64()
+            if (try c.add_plane(at, DmabufPlane { fd, plane_idx, offset, stride, modifier })) is .Err(e) {
+                SocketIo.close_fd(fd)
+                fail e
+            }
+        }
+        .Create { width, height, format, flags } => {
+            let made = c.import_dmabuf(at, width, height, format, flags)?
+            if made is .Ok(kind) && c.announce_dmabuf(at, kind) { return }
+            c.emit(at.client) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_failed(mut w, at.object) }
+        }
+        .CreateImmed { buffer_id, width, height, format, flags } => {
+            if at.version < 2 { fail bad_method(at) }
+            let made = c.import_dmabuf(at, width, height, format, flags)?
+            match made {
+                .Ok(kind) => {
+                    let raw = c.add_dmabuf(at.client, buffer_id, kind)
+                    c.add_object(at.client, buffer_id, bwl.proto.wayland.WL_BUFFER_INTERFACE, 1, raw)?
+                }
+                .Err(e) => fail fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER, "import failed: $e")
+            }
+        }
+        .SetSamplingDevice(_) => fail bad_method(at)
+    }
+}
+
+/// Adds `plane` to the parameters `at`, which own its descriptor unless this fails.
+priv fn Compositor.add_plane(mut c: Compositor, at: Target, plane: DmabufPlane) fails { Fault } {
+    let .Some(rec) = c.params.get_view(at.tag) else { fail bad_object(at.object) }
+    if rec.used { fail already_used(at) }
+    let index = plane.plane_idx
+    if index >= MAX_DMABUF_PLANES {
+        fail fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX, "invalid plane $index")
+    }
+    if rec.planes.any({ p => p.plane_idx == index }) {
+        fail fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET, "plane $index is set already")
+    }
+    if c.params.remove(at.tag) is .Some(found) {
+        let rec = found
+        rec.planes.push(plane)
+        c.params.insert(at.tag, move rec)
+    }
+}
+
+/// Uses up the parameters `at` and has [[DmabufBackend]] import what they describe. Their descriptors are
+/// closed either way.
+priv fn Compositor.import_dmabuf(mut c: Compositor, at: Target, width: i32, height: i32, format: u32, flags: u32)
+    -> Result<BufferKind, DmabufError> needs { SocketIo, DmabufBackend } fails { Fault } {
+    let .Some(rec) = c.params.remove(at.tag) else { fail bad_object(at.object) }
+    c.params.insert(at.tag, ParamsRec { client: rec.client, planes: [], used: true })
+    if rec.used { fail already_used(at) }
+    defer close_planes(rec.planes)
+    // The indices are distinct, so none is missing when all are below their number.
+    let count = rec.planes.len()
+    if count == 0 || rec.planes.any({ p => p.plane_idx.to_u64() >= count }) {
+        fail fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE, "a plane is missing")
+    }
+    if width <= 0 || height <= 0 {
+        fail fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS, "invalid size ${width}x${height}")
+    }
+    let spec = DmabufSpec { width: width.to_u32(), height: height.to_u32(), format, flags, planes: rec.planes.clone() }
+    match (try DmabufBackend.import_buffer(spec)) {
+        .Ok(id) => .Ok(.Dmabuf { id, width: spec.width, height: spec.height })
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Records a dmabuf as the client's `wl_buffer` `obj` and returns its [[BufferRef]].
+priv fn Compositor.add_dmabuf(mut c: Compositor, client: ClientId, obj: u32, kind: BufferKind) -> u64 {
+    let raw = DMABUF_REF_BIT | c.take_tag()
+    c.buffers.insert(raw, BufferRec { client, obj, kind })
+    raw
+}
+
+/// Gives the client a `wl_buffer` with an ID of the server's for the parameters `at`. Without such an ID the
+/// dmabuf is released, and the result is `false`.
+priv fn Compositor.announce_dmabuf(mut c: Compositor, at: Target, kind: BufferKind) -> bool needs { SocketIo, DmabufBackend } {
+    let raw = c.add_dmabuf(at.client, 0, kind)
+    let made = try c.server.alloc_object(at.client, ObjectEntry { interface: bwl.proto.wayland.WL_BUFFER_INTERFACE, version: 1, tag: raw })
+    let .Ok(obj) = made else {
+        c.buffers.remove(raw)
+        if kind is .Dmabuf { id, .. } { DmabufBackend.release_buffer(id) }
+        return false
+    }
+    c.buffers.insert(raw, BufferRec { client: at.client, obj, kind })
+    c.emit(at.client) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_created(mut w, at.object, obj) }
+    true
+}
+
+priv fn already_used(at: Target) -> Fault {
+    fault(at.object, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "the parameters were used already")
+}
+
+priv fn close_planes(planes: Vec<DmabufPlane>) needs { SocketIo } {
+    for plane in planes { SocketIo.close_fd(plane.fd) }
 }
 
 /// Sends `wl_buffer.release` for buffers a surface let go of, unless another one shows them.
-priv fn Compositor.release_buffers(mut c: Compositor, released: Vec<BufferRef>) needs { SocketIo, std.sys.Fs } {
+priv fn Compositor.release_buffers(mut c: Compositor, released: Vec<BufferRef>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     for buffer in released {
         if c.is_buffer_shown(buffer) { continue }
         if c.buffers.lookup(buffer.raw) is .Some(rec) && rec.obj != 0 {
@@ -1102,7 +1373,7 @@ priv fn Compositor.release_buffers(mut c: Compositor, released: Vec<BufferRef>) 
 }
 
 priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSurfaceRequest, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     let rec = c.target_rec(at)?
     let surface = rec.surface
     match q {
@@ -1183,7 +1454,7 @@ priv fn surface_fault(rec: SurfaceRec, e: SurfaceError) -> Fault {
 
 /// Tells the client and the caller what a commit of `surface` did.
 priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outcome: CommitOutcome, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, std.sys.Fs } {
+    needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
     c.release_buffers(outcome.released_buffers)
     c.drop_dead_grabs()
@@ -1295,9 +1566,9 @@ priv fn Compositor.window_size(c: Compositor, surface: SurfaceId) -> (u32, u32) 
     if state.window_geometry is .Some(rect) {
         return (rect.width.to_u32(), rect.height.to_u32())
     }
-    match c.shm.get_buffer(BufferId { raw: content.raw }) {
-        .Some(buffer) => {
-            let extent = surface_extent(state, buffer.width, buffer.height)
+    match c.buffer_size(content) {
+        .Some(size) => {
+            let extent = surface_extent(state, size.0, size.1)
             (extent.width, extent.height)
         }
         .None => (0, 0)
@@ -1555,8 +1826,8 @@ priv fn Compositor.check_viewport(c: Compositor, rec: SurfaceRec) fails { Fault 
     if !v.has_dest && (v.src_w.raw % 256 != 0 || v.src_h.raw % 256 != 0) {
         fail fault(rec.viewport_obj, bwl.proto.viewporter.WP_VIEWPORT_ERROR_BAD_SIZE, "a fractional source needs a destination")
     }
-    let .Some(buffer) = c.shm.get_buffer(BufferId { raw: shown.raw }) else { return }
-    if !source_fits(v.src_x, v.src_w, scale, buffer.width) || !source_fits(v.src_y, v.src_h, scale, buffer.height) {
+    let .Some((buffer_w, buffer_h)) = c.buffer_size(shown) else { return }
+    if !source_fits(v.src_x, v.src_w, scale, buffer_w) || !source_fits(v.src_y, v.src_h, scale, buffer_h) {
         fail fault(rec.viewport_obj, bwl.proto.viewporter.WP_VIEWPORT_ERROR_OUT_OF_BUFFER, "the source is not inside the buffer")
     }
 }
@@ -1569,7 +1840,7 @@ priv fn source_fits(start: Fixed, length: Fixed, scale: i32, pixels: u32) -> boo
 
 /// Ends `surface`: its callbacks fire, its buffers are released, and the window it was, or was part of,
 /// reports the change.
-priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs } {
+priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let .Some(rec) = c.recs.lookup(surface.raw) else { return }
     let callbacks: Vec<u32> = []
     let shown = false
@@ -1608,7 +1879,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
 /// Takes the role object from `rec`, so that the client may assign the role anew. [[SurfaceTable]] gives a
 /// surface a role only once, so the `wl_surface` continues as a new, empty surface. Its input region, scale and
 /// viewport are the `wl_surface`'s own state and stay.
-priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs } {
+priv fn Compositor.renew_surface(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) -> SurfaceRec needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let surface = c.surfaces.create_surface(rec.client.raw, rec.surface_obj)
     copy_surface_state(mut c.surfaces, rec.surface, surface)
     c.retire_surface(rec.surface, mut out)
@@ -1663,7 +1934,7 @@ priv fn Compositor.on_subcompositor(mut c: Compositor, at: Target, q: bwl.proto.
 }
 
 priv fn Compositor.on_subsurface(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSubsurfaceRequest, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     // A sub-surface may outlive its wl_surface, and then does nothing.
     let live = c.rec_of_slot(at.tag)
     if q is .Destroy {
@@ -1696,7 +1967,7 @@ priv fn check_sibling(at: Target, done: Result<(), SurfaceError>) fails { Fault 
     }
 }
 
-priv fn Compositor.set_sync(mut c: Compositor, rec: SurfaceRec, sync: bool, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs } {
+priv fn Compositor.set_sync(mut c: Compositor, rec: SurfaceRec, sync: bool, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let done = try c.surfaces.subsurface_set_sync(rec.surface, sync)
     if done is .Ok(outcome) {
         c.after_commit(rec.surface, outcome.clone(), mut out)
@@ -1778,7 +2049,7 @@ priv fn Compositor.positioner_arg(c: Compositor, client: ClientId, id: u32) -> X
 }
 
 priv fn Compositor.on_xdg_surface(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgSurfaceRequest, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     let rec = c.target_rec(at)?
     match q {
         .Destroy => {
@@ -1845,7 +2116,7 @@ priv fn check_role_free(at: Target, rec: SurfaceRec, role: SurfaceRole) fails { 
 
 /// Handles the destruction of an `xdg_toplevel` or `xdg_popup`: the surface is unmapped, and its
 /// `xdg_surface` is as if just created.
-priv fn Compositor.destroy_xdg_role(mut c: Compositor, at: Target, rec: SurfaceRec, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs } {
+priv fn Compositor.destroy_xdg_role(mut c: Compositor, at: Target, rec: SurfaceRec, mut out: Vec<CompositorEvent>) needs { SocketIo, std.sys.Fs, DmabufBackend } {
     let fresh = c.renew_surface(rec, mut out)
     // A new surface has no role or buffer that could stand in the way.
     let _ = (try c.surfaces.assign_xdg_surface(fresh.surface)).ok()
@@ -1853,7 +2124,7 @@ priv fn Compositor.destroy_xdg_role(mut c: Compositor, at: Target, rec: SurfaceR
 }
 
 priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgToplevelRequest, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     let rec = c.target_rec(at)?
     let surface = rec.surface
     match q {
@@ -1907,7 +2178,7 @@ priv fn Compositor.on_toplevel(mut c: Compositor, at: Target, q: bwl.proto.xdg_s
 }
 
 priv fn Compositor.on_popup(mut c: Compositor, at: Target, q: bwl.proto.xdg_shell.XdgPopupRequest, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, std.sys.Fs } fails { Fault } {
+    needs { SocketIo, std.sys.Fs, DmabufBackend } fails { Fault } {
     let rec = c.target_rec(at)?
     match q {
         .Destroy => c.destroy_xdg_role(at, rec, mut out)
@@ -2257,8 +2528,8 @@ priv fn Compositor.resolve_pointer_target(c: Compositor, root: SurfaceId, wx: Fi
     for back in 0..layers.len() {
         let layer = layers[layers.len() - 1 - back]
         let .Some(rec) = c.recs.lookup(layer.surface.raw) else { continue }
-        let .Some(buffer) = c.shm.get_buffer(BufferId { raw: layer.buffer.raw }) else { continue }
-        let extent = content_extent(layer.scale, layer.viewport, buffer.width, buffer.height)
+        let .Some((buffer_w, buffer_h)) = c.buffer_size(layer.buffer) else { continue }
+        let extent = content_extent(layer.scale, layer.viewport, buffer_w, buffer_h)
         let x = offset_within(wx, layer.x, extent.width)
         let y = offset_within(wy, layer.y, extent.height)
         if x is .Some(sx) && y is .Some(sy) {
@@ -2393,7 +2664,7 @@ priv fn Compositor.send_offer(mut c: Compositor, client: ClientId, device: u32, 
 
 /// Releases everything a disconnected client had.
 priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, DmabufBackend } {
     let owned = [rec for rec in c.recs.values_view() if rec.client == client]
     c.grabs.retain { _, grab => grab.client_id != client.raw }
     // All windows first, so that taking one apart reports no damage.
@@ -2419,6 +2690,10 @@ priv fn Compositor.forget_client(mut c: Compositor, mut poller: std.sys.Poller, 
         c.pools.remove(raw)
         let _ = (try c.shm.destroy_pool(PoolId { raw })).ok()
     }
+    for rec in c.params.values_view() {
+        if rec.client == client { close_planes(rec.planes) }
+    }
+    c.params.retain { _, rec => rec.client != client }
     c.positioners.retain { _, rec => rec.client != client }
     c.regions.retain { _, rec => rec.client != client }
     c.sources.retain { _, rec => rec.client != client }

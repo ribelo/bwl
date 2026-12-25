@@ -82,7 +82,7 @@ priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys
 
 /// Lets compositor and window answer each other until both are quiet. Returns the window's events.
 priv fn exchange(mut c: Compositor, mut host: std.sys.Poller, mut seen: Vec<CompositorEvent>, mut t: WindowUnderTest) -> Vec<ClientEvent>
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys } fails { std.sys.IoError, ClientError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, ClientError } {
     let got: Vec<ClientEvent> = []
     let out: Vec<CompositorEvent> = []
     for _ in 0..4 {
@@ -250,7 +250,7 @@ priv fn host_frame(p: TestPeer, view: HostView) -> HostFrame fails { WireError, 
 test "client: a window on a live compositor shows exact pixels, gets exact input, and leaves nothing open" {
     provide {
         std.sys.SystemStdio, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
-        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, std.tasks.PoolTasks
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled, std.tasks.PoolTasks
     } {
         let dir = short_dir_open("w")?
         defer short_dir_close(move dir)

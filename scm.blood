@@ -23,6 +23,10 @@ pub shareable extern service ScmSys {
     priv fn dup_cloexec(fd: i32) -> i32 fails { std.os.Errno } = "bwl_scm_dup_cloexec"
     @target(os: "linux")
     priv fn pipe_nonblock(mut read_fd: i32, mut write_fd: i32) -> i32 fails { std.os.Errno } = "bwl_scm_pipe_nonblock"
+    @target(os: "linux")
+    priv fn dmabuf_read_linear(fd: i32, offset: u32, stride: u32, width: u32, height: u32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bwl_scm_dmabuf_read_linear"
+    @target(os: "linux")
+    priv fn stat_rdev(path: std.ffi.CStr, mut rdev: u64) -> i32 fails { std.os.Errno } = "bwl_scm_stat_rdev"
 }
 
 /// Result of one `recv_with_fds` call on a non-blocking Unix domain socket.
@@ -108,4 +112,27 @@ pub fn scm_pipe_nonblock() -> (std.os.Fd, std.os.Fd) needs { ScmSys } fails { st
     let w: i32 = -1
     let _ = ScmSys.pipe_nonblock(mut r, mut w)?
     (std.os.from_raw(r), std.os.from_raw(w))
+}
+
+/// Reads a single-plane linear dmabuf (`DRM_FORMAT_MOD_LINEAR`) via `DMA_BUF_IOCTL_SYNC` + `mmap`
+/// into `out` (`width * height * 4` raw 32-bit pixels, tightly packed by row). Falls back gracefully
+/// if `DMA_BUF_IOCTL_SYNC` returns `ENOTTY` (e.g. memfd in tests).
+pub fn scm_dmabuf_read_linear(fd: i32, offset: u32, stride: u32, width: u32, height: u32, mut out: [u8])
+    needs { ScmSys }
+    fails { std.os.Errno }
+{
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let _ = ScmSys.dmabuf_read_linear(fd, offset, stride, width, height, mut out)?
+}
+
+/// Returns `st_rdev` (`dev_t`) of a Linux device node (e.g. `/dev/dri/renderD128`).
+pub fn scm_stat_rdev(path: std.ffi.CStr) -> u64 needs { ScmSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let rdev: u64 = 0
+    let _ = ScmSys.stat_rdev(path, mut rdev)?
+    rdev
 }
