@@ -1,0 +1,539 @@
+/// Wire round trips for the capture and input-injection protocol modules a desktop-automation client uses.
+namespace bwl
+
+priv fn assert_fresh(root: str, suffix: str, module: str) needs { std.sys.Env, std.sys.Fs } fails { NotFound, std.Malformed, std.sys.IoError, XmlSpecError } {
+    let .Some(dir) = std.sys.Env.var(root) else { fail NotFound {} }
+    let spec = parse_protocol_xml(std.sys.Fs.read("$dir$suffix")?)?
+    assert codegen_protocol(spec, "bwl.proto.$module") == std.sys.Fs.read_text("proto/${module}.blood")?
+}
+
+test "capture and input modules match a fresh generation from the pinned XMLs" {
+    provide { std.sys.Host } {
+        assert_fresh(
+            "BWL_WLR_PROTOCOLS_DIR",
+            "/unstable/wlr-screencopy-unstable-v1.xml",
+            "wlr_screencopy_v1",
+        )?
+        assert_fresh(
+            "BWL_WLR_PROTOCOLS_DIR",
+            "/unstable/wlr-virtual-pointer-unstable-v1.xml",
+            "wlr_virtual_pointer_v1",
+        )?
+        assert_fresh(
+            "BWL_WAYLAND_PROTOCOLS_DIR",
+            "/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml",
+            "ext_image_copy_capture_v1",
+        )?
+        assert_fresh(
+            "BWL_WAYLAND_PROTOCOLS_DIR",
+            "/staging/ext-image-capture-source/ext-image-capture-source-v1.xml",
+            "ext_image_capture_source_v1",
+        )?
+        assert_fresh(
+            "BWL_WAYLAND_PROTOCOLS_DIR",
+            "/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml",
+            "ext_foreign_toplevel_list_v1",
+        )?
+    }
+}
+
+/// The devShell pins no copy of this XML, so the test carries the wlroots one without its prose.
+test "virtual_keyboard module matches a fresh generation from the wlroots XML" {
+    let xml_text = """
+        <protocol name="virtual_keyboard_unstable_v1">
+          <interface name="zwp_virtual_keyboard_v1" version="1">
+            <request name="keymap">
+              <arg name="format" type="uint" enum="wl_keyboard.keymap_format"/>
+              <arg name="fd" type="fd"/>
+              <arg name="size" type="uint"/>
+            </request>
+            <enum name="error">
+              <entry name="no_keymap" value="0"/>
+              <entry name="invalid_keymap_format" value="1"/>
+            </enum>
+            <request name="key">
+              <arg name="time" type="uint"/>
+              <arg name="key" type="uint"/>
+              <arg name="state" type="uint"/>
+            </request>
+            <request name="modifiers">
+              <arg name="mods_depressed" type="uint"/>
+              <arg name="mods_latched" type="uint"/>
+              <arg name="mods_locked" type="uint"/>
+              <arg name="group" type="uint"/>
+            </request>
+            <request name="destroy" type="destructor" since="1"/>
+          </interface>
+          <interface name="zwp_virtual_keyboard_manager_v1" version="1">
+            <enum name="error">
+              <entry name="unauthorized" value="0"/>
+            </enum>
+            <request name="create_virtual_keyboard">
+              <arg name="seat" type="object" interface="wl_seat"/>
+              <arg name="id" type="new_id" interface="zwp_virtual_keyboard_v1"/>
+            </request>
+          </interface>
+        </protocol>
+        """
+    let spec = parse_protocol_xml(xml_text)?
+    provide { std.sys.Host } {
+        assert codegen_protocol(spec, "bwl.proto.virtual_keyboard_v1") == std.sys.Fs.read_text("proto/virtual_keyboard_v1.blood")?
+    }
+}
+
+test "capture and input encoders write the exact wire words" {
+    let w = WireWriter.new()
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_keymap(mut w, 9, 1, 33, 4096)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_motion_absolute(mut w, 10, 7, 640, 400, 2560, 1440)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, 11, 12)?
+    // Each message: object id, size << 16 | opcode, arguments. The fd travels outside the bytes.
+    let words: [u32; 14] = [9, 0x00100000, 1, 4096, 10, 0x001c0001, 7, 640, 400, 2560, 1440, 11, 0x000c0002, 12]
+    let expected: Vec<u8> = []
+    for word in words {
+        for shift in [0u32, 8, 16, 24] {
+            expected.push(((word >> shift) & 0xff).to_u8())
+        }
+    }
+    assert w.bytes.view_of() == expected.view_of()
+    assert w.fds.len() == 1
+    assert w.fds[0] == 33
+}
+
+test "wlr_screencopy round-trips every request and event" {
+    let w = WireWriter.new()
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output(mut w, 101, 20, 1, 5)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_capture_output_region(mut w, 101, 21, 0, 5, -8, 16, 640, 480)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_manager_v1_destroy(mut w, 101)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy(mut w, 102, 30)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_destroy(mut w, 102)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_copy_with_damage(mut w, 102, 31)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer(mut w, 102, 1, 2560, 1440, 10240)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_flags(mut w, 102, 1)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_ready(mut w, 102, 1, 2, 999999999)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_failed(mut w, 102)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_damage(mut w, 102, 3, 4, 50, 60)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_linux_dmabuf(mut w, 102, 0x34325258, 2560, 1440)?
+    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer_done(mut w, 102)?
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_manager_v1_request(0, mut r, data, fds)? == .Some(.CaptureOutput { frame: 20, overlay_cursor: 1, output: 5 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 1
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_manager_v1_request(1, mut r, data, fds)? == .Some(.CaptureOutputRegion { frame: 21, overlay_cursor: 0, output: 5, x: -8, y: 16, width: 640, height: 480 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 2
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_manager_v1_request(2, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_request(0, mut r, data, fds)? == .Some(.Copy { buffer: 30 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_request(1, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_request(2, mut r, data, fds)? == .Some(.CopyWithDamage { buffer: 31 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(0, mut r, data, fds)? == .Some(.Buffer { format: 1, width: 2560, height: 1440, stride: 10240 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(1, mut r, data, fds)? == .Some(.Flags { flags: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(2, mut r, data, fds)? == .Some(.Ready { tv_sec_hi: 1, tv_sec_lo: 2, tv_nsec: 999999999 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 3
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(3, mut r, data, fds)? == .Some(.Failed)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 4
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(4, mut r, data, fds)? == .Some(.Damage { x: 3, y: 4, width: 50, height: 60 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 5
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(5, mut r, data, fds)? == .Some(.LinuxDmabuf { format: 0x34325258, width: 2560, height: 1440 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 6
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(6, mut r, data, fds)? == .Some(.BufferDone)
+    assert r.end_offset() == data.len()
+    assert r.fd_cursor() == fds.len()
+}
+
+test "wlr_virtual_pointer round-trips every request, with nullable seat and output" {
+    let w = WireWriter.new()
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_motion(mut w, 101, 100, Fixed.from_f64(-1.5), Fixed.from_int(20))?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_motion_absolute(mut w, 101, 101, 640, 400, 2560, 1440)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_button(mut w, 101, 102, 0x110, 1)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis(mut w, 101, 103, 0, Fixed.from_int(-15))?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_frame(mut w, 101)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis_source(mut w, 101, 1)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis_stop(mut w, 101, 104, 1)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_axis_discrete(mut w, 101, 105, 0, Fixed.from_int(15), -1)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_v1_destroy(mut w, 101)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer(mut w, 102, .Some(6), 40)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer(mut w, 102, .None, 41)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_destroy(mut w, 102)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(mut w, 102, .None, .Some(5), 42)?
+    bwl.proto.wlr_virtual_pointer_v1.encode_zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(mut w, 102, .Some(6), .None, 43)?
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(0, mut r, data, fds)? == .Some(.Motion { time: 100, dx: Fixed.from_f64(-1.5), dy: Fixed.from_int(20) })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 1
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(1, mut r, data, fds)? == .Some(.MotionAbsolute { time: 101, x: 640, y: 400, x_extent: 2560, y_extent: 1440 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 2
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(2, mut r, data, fds)? == .Some(.Button { time: 102, button: 0x110, state: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 3
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(3, mut r, data, fds)? == .Some(.Axis { time: 103, axis: 0, value: Fixed.from_int(-15) })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 4
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(4, mut r, data, fds)? == .Some(.Frame)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 5
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(5, mut r, data, fds)? == .Some(.AxisSource { axis_source: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 6
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(6, mut r, data, fds)? == .Some(.AxisStop { time: 104, axis: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 7
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(7, mut r, data, fds)? == .Some(.AxisDiscrete { time: 105, axis: 0, value: Fixed.from_int(15), discrete: -1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 8
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(8, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_manager_v1_request(0, mut r, data, fds)? == .Some(.CreateVirtualPointer { seat: .Some(6), id: 40 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_manager_v1_request(0, mut r, data, fds)? == .Some(.CreateVirtualPointer { seat: .None, id: 41 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_manager_v1_request(1, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_manager_v1_request(2, mut r, data, fds)? == .Some(.CreateVirtualPointerWithOutput { seat: .None, output: .Some(5), id: 42 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_manager_v1_request(2, mut r, data, fds)? == .Some(.CreateVirtualPointerWithOutput { seat: .Some(6), output: .None, id: 43 })
+    assert r.end_offset() == data.len()
+    assert r.fd_cursor() == fds.len()
+}
+
+test "virtual_keyboard round-trips every request, passing the keymap fd out of band" {
+    let w = WireWriter.new()
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mut w, 101, 6, 50)?
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_keymap(mut w, 102, 1, 33, 65536)?
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_key(mut w, 102, 200, 30, 1)?
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_modifiers(mut w, 102, 1, 2, 4, 3)?
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_destroy(mut w, 102)?
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_manager_v1_request(0, mut r, data, fds)? == .Some(.CreateVirtualKeyboard { seat: 6, id: 50 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(0, mut r, data, fds)? == .Some(.Keymap { format: 1, fd: 33, size: 65536 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(1, mut r, data, fds)? == .Some(.Key { time: 200, key: 30, state: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(2, mut r, data, fds)? == .Some(.Modifiers { mods_depressed: 1, mods_latched: 2, mods_locked: 4, group: 3 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 3
+    assert bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(3, mut r, data, fds)? == .Some(.Destroy)
+    assert r.end_offset() == data.len()
+    assert r.fd_cursor() == fds.len()
+}
+
+test "ext_image_copy_capture round-trips every request and event" {
+    let w = WireWriter.new()
+    let device: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_manager_v1_create_session(mut w, 101, 60, 61, 1)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_manager_v1_create_pointer_cursor_session(mut w, 101, 62, 61, 7)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_manager_v1_destroy(mut w, 101)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_create_frame(mut w, 102, 63)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_destroy(mut w, 102)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_buffer_size(mut w, 102, 2560, 1440)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_shm_format(mut w, 102, 1)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_dmabuf_device(mut w, 102, device)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_dmabuf_format(mut w, 102, 0x34325258, [])?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_done(mut w, 102)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_session_v1_stopped(mut w, 102)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_destroy(mut w, 103)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_attach_buffer(mut w, 103, 64)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_damage_buffer(mut w, 103, 0, -1, 100, 200)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_capture(mut w, 103)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_transform(mut w, 103, 3)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_damage(mut w, 103, 5, -6, 70, 80)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_presentation_time(mut w, 103, 0, 77, 88)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_ready(mut w, 103)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_frame_v1_failed(mut w, 103, 1)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_cursor_session_v1_destroy(mut w, 104)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_cursor_session_v1_get_capture_session(mut w, 104, 65)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_cursor_session_v1_enter(mut w, 104)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_cursor_session_v1_leave(mut w, 104)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_cursor_session_v1_position(mut w, 104, -3, 9)?
+    bwl.proto.ext_image_copy_capture_v1.encode_ext_image_copy_capture_cursor_session_v1_hotspot(mut w, 104, 4, -5)?
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_manager_v1_request(0, mut r, data, fds)? == .Some(.CreateSession { session: 60, source: 61, options: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_manager_v1_request(1, mut r, data, fds)? == .Some(.CreatePointerCursorSession { session: 62, source: 61, pointer: 7 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 2
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_manager_v1_request(2, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_request(0, mut r, data, fds)? == .Some(.CreateFrame { frame: 63 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_request(1, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(0, mut r, data, fds)? == .Some(.BufferSize { width: 2560, height: 1440 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(1, mut r, data, fds)? == .Some(.ShmFormat { format: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(2, mut r, data, fds)? == .Some(.DmabufDevice { device: [1, 2, 3, 4, 5, 6, 7, 8] })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 3
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(3, mut r, data, fds)? == .Some(.DmabufFormat { format: 0x34325258, modifiers: [] })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 4
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(4, mut r, data, fds)? == .Some(.Done)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 5
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_session_v1_event(5, mut r, data, fds)? == .Some(.Stopped)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_request(0, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_request(1, mut r, data, fds)? == .Some(.AttachBuffer { buffer: 64 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 2
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_request(2, mut r, data, fds)? == .Some(.DamageBuffer { x: 0, y: -1, width: 100, height: 200 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 3
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_request(3, mut r, data, fds)? == .Some(.Capture)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_event(0, mut r, data, fds)? == .Some(.Transform { transform: 3 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_event(1, mut r, data, fds)? == .Some(.Damage { x: 5, y: -6, width: 70, height: 80 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 2
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_event(2, mut r, data, fds)? == .Some(.PresentationTime { tv_sec_hi: 0, tv_sec_lo: 77, tv_nsec: 88 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 3
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_event(3, mut r, data, fds)? == .Some(.Ready)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 4
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_event(4, mut r, data, fds)? == .Some(.Failed { reason: 1 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 104 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_cursor_session_v1_request(0, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 104 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_cursor_session_v1_request(1, mut r, data, fds)? == .Some(.GetCaptureSession { session: 65 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 104 && r.header.opcode == 0
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_cursor_session_v1_event(0, mut r, data, fds)? == .Some(.Enter)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 104 && r.header.opcode == 1
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_cursor_session_v1_event(1, mut r, data, fds)? == .Some(.Leave)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 104 && r.header.opcode == 2
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_cursor_session_v1_event(2, mut r, data, fds)? == .Some(.Position { x: -3, y: 9 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 104 && r.header.opcode == 3
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_cursor_session_v1_event(3, mut r, data, fds)? == .Some(.Hotspot { x: 4, y: -5 })
+    assert r.end_offset() == data.len()
+    assert r.fd_cursor() == fds.len()
+}
+
+test "ext_image_capture_source round-trips every request" {
+    let w = WireWriter.new()
+    bwl.proto.ext_image_capture_source_v1.encode_ext_image_capture_source_v1_destroy(mut w, 101)?
+    bwl.proto.ext_image_capture_source_v1.encode_ext_output_image_capture_source_manager_v1_create_source(mut w, 102, 70, 5)?
+    bwl.proto.ext_image_capture_source_v1.encode_ext_output_image_capture_source_manager_v1_destroy(mut w, 102)?
+    bwl.proto.ext_image_capture_source_v1.encode_ext_foreign_toplevel_image_capture_source_manager_v1_create_source(mut w, 103, 71, 80)?
+    bwl.proto.ext_image_capture_source_v1.encode_ext_foreign_toplevel_image_capture_source_manager_v1_destroy(mut w, 103)?
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.ext_image_capture_source_v1.decode_ext_image_capture_source_v1_request(0, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.ext_image_capture_source_v1.decode_ext_output_image_capture_source_manager_v1_request(0, mut r, data, fds)? == .Some(.CreateSource { source: 70, output: 5 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.ext_image_capture_source_v1.decode_ext_output_image_capture_source_manager_v1_request(1, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 0
+    assert bwl.proto.ext_image_capture_source_v1.decode_ext_foreign_toplevel_image_capture_source_manager_v1_request(0, mut r, data, fds)? == .Some(.CreateSource { source: 71, toplevel_handle: 80 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 103 && r.header.opcode == 1
+    assert bwl.proto.ext_image_capture_source_v1.decode_ext_foreign_toplevel_image_capture_source_manager_v1_request(1, mut r, data, fds)? == .Some(.Destroy)
+    assert r.end_offset() == data.len()
+    assert r.fd_cursor() == fds.len()
+}
+
+test "ext_foreign_toplevel_list round-trips every request and event, with UTF-8 titles" {
+    let w = WireWriter.new()
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_stop(mut w, 101)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_destroy(mut w, 101)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_toplevel(mut w, 101, 0xff000001)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_list_v1_finished(mut w, 101)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_destroy(mut w, 102)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_closed(mut w, 102)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_done(mut w, 102)?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_title(mut w, 102, "Zażółć gęślą jaźń")?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_app_id(mut w, 102, "org.gnome.Calculator")?
+    bwl.proto.ext_foreign_toplevel_list_v1.encode_ext_foreign_toplevel_handle_v1_identifier(mut w, 102, "")?
+    let data = w.bytes.view_of()
+    let fds = w.fds.view_of()
+
+    let r = WireReader.begin(data, 0, 0)?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_list_v1_request(0, mut r, data, fds)? == .Some(.Stop)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 1
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_list_v1_request(1, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 0
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_list_v1_event(0, mut r, data, fds)? == .Some(.Toplevel { toplevel: 0xff000001 })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 101 && r.header.opcode == 1
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_list_v1_event(1, mut r, data, fds)? == .Some(.Finished)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_request(0, mut r, data, fds)? == .Some(.Destroy)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 0
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(0, mut r, data, fds)? == .Some(.Closed)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 1
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(1, mut r, data, fds)? == .Some(.Done)
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 2
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(2, mut r, data, fds)? == .Some(.Title { title: "Zażółć gęślą jaźń" })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 3
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(3, mut r, data, fds)? == .Some(.AppId { app_id: "org.gnome.Calculator" })
+
+    r = WireReader.begin(data, r.end_offset(), r.fd_cursor())?
+    assert r.header.object_id == 102 && r.header.opcode == 4
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(4, mut r, data, fds)? == .Some(.Identifier { identifier: "" })
+    assert r.end_offset() == data.len()
+    assert r.fd_cursor() == fds.len()
+}
+
+test "capture and input decoders answer None for unknown opcodes and fail on malformed arguments" {
+    let no_fds: [i32; 0] = []
+    let w = WireWriter.new()
+    // zwlr_screencopy_frame_v1.failed takes no arguments.
+    w.begin_msg(7, bwl.proto.wlr_screencopy_v1.ZWLR_SCREENCOPY_FRAME_V1_EVT_FAILED)
+    w.put_u32(1)
+    w.finish_msg()?
+    bwl.proto.virtual_keyboard_v1.encode_zwp_virtual_keyboard_v1_keymap(mut w, 8, 1, 33, 4096)?
+    let data = w.bytes.view_of()
+
+    let r1 = WireReader.begin(data, 0, 0)?
+    assert bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(7, mut r1, data, no_fds)? is .None
+    assert bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(9, mut r1, data, no_fds)? is .None
+    assert bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(4, mut r1, data, no_fds)? is .None
+    assert bwl.proto.ext_image_copy_capture_v1.decode_ext_image_copy_capture_frame_v1_event(5, mut r1, data, no_fds)? is .None
+    assert bwl.proto.ext_image_capture_source_v1.decode_ext_image_capture_source_v1_request(1, mut r1, data, no_fds)? is .None
+    assert bwl.proto.ext_foreign_toplevel_list_v1.decode_ext_foreign_toplevel_handle_v1_event(5, mut r1, data, no_fds)? is .None
+    let trailing = try bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_event(3, mut r1, data, no_fds)
+    assert trailing is .Err(.TrailingBytes { count: 4 })
+
+    let r2 = WireReader.begin(data, r1.end_offset(), 0)?
+    let missing = try bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(0, mut r2, data, no_fds)
+    assert missing is .Err(.MissingFd)
+}
