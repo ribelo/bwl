@@ -483,7 +483,8 @@ test "punctuation, keypad and alias names reach the key with that symbol" {
         ("Del", "Delete", 111, "Delete"), (" ", "Space", 57, "space"), ("ArrowUp", "Up", 103, "Up"),
         ("ArrowDown", "Down", 108, "Down"), ("ArrowLeft", "Left", 105, "Left"), ("ArrowRight", "Right", 106, "Right"),
         ("PrintScreen", "Print", 99, "Print"), ("Menu", "Menu", 139, "Menu"), ("Insert", "Insert", 110, "Insert"),
-        ("CapsLock", "CapsLock", 58, "Caps_Lock"), ("ctrl", "control", 29, "Control_L"), ("shift", "Shift", 42, "Shift_L"),
+        ("CapsLock", "CapsLock", 58, "Caps_Lock"), ("NumLock", "NumLock", 69, "Num_Lock"),
+        ("ScrollLock", "ScrollLock", 70, "Scroll_Lock"), ("ctrl", "control", 29, "Control_L"), ("shift", "Shift", 42, "Shift_L"),
         ("alt", "Alt", 56, "Alt_L"), ("super", "meta", 125, "Super_L"),
         ("KP_0", "KP_0", 82, "KP_0"), ("KP_1", "KP_1", 79, "KP_1"), ("KP_2", "KP_2", 80, "KP_2"), ("KP_3", "KP_3", 81, "KP_3"),
         ("KP_4", "KP_4", 75, "KP_4"), ("KP_5", "KP_5", 76, "KP_5"), ("KP_6", "KP_6", 77, "KP_6"), ("KP_7", "KP_7", 71, "KP_7"),
@@ -501,6 +502,28 @@ test "punctuation, keypad and alias names reach the key with that symbol" {
         }
         assert symbols.contains("[ ${c.3} ]") || symbols.contains("[ ${c.3}, ")
     }
+}
+
+test "the keymap defines the three lock indicators, their keys and their modifiers" {
+    assert evdev_key_from_name("NumLock") == .Some(69)
+    assert evdev_key_from_name("ScrollLock") == .Some(70)
+    // Indicator number, LED name, the modifier it shows, key name, keycode, keysym, real modifier.
+    let locks: Vec<(u32, str, str, str, u32, str, str)> = [
+        (1, "Caps Lock", "Lock", "<CAPS>", 66, "Caps_Lock", "Lock"),
+        (2, "Num Lock", "NumLock", "<NMLK>", 77, "Num_Lock", "Mod2"),
+        (3, "Scroll Lock", "ScrollLock", "<SCLK>", 78, "Scroll_Lock", "Mod3"),
+    ]
+    let lines = MINIMAL_XKB_KEYMAP.split("\n").map({ l => l.trim() })
+    for k in locks {
+        let shown = "whichModState = Locked; modifiers = ${k.2};"
+        assert lines.contains("indicator ${k.0} = \"${k.1}\";")
+        assert lines.any({ l => l.starts_with("indicator \"${k.1}\" {") && l.contains(shown) })
+        assert lines.contains("${k.3} = ${k.4};")
+        assert lines.contains("key ${k.3} { [ ${k.5} ] };")
+        assert lines.any({ l => l.starts_with("interpret ${k.5} +") && l.contains("LockMods(modifiers=${k.6})") })
+        assert lines.contains("modifier_map ${k.6} { ${k.3} };")
+    }
+    assert lines.filter({ l => l == "virtual_modifiers Alt, Super, NumLock, ScrollLock;" }).len() == 2
 }
 
 test "key names map to evdev codes" {

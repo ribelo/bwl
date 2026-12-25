@@ -23,7 +23,7 @@ pub enum FocusPolicy {
 }
 
 /// The arguments of `wl_keyboard.modifiers`: real modifier masks of [[MINIMAL_XKB_KEYMAP]]
-/// (Shift 1, Lock 2, Control 4, Mod1/Alt 8, Mod4/Super 64).
+/// (Shift 1, Lock 2, Control 4, Mod1/Alt 8, Mod2/NumLock 16, Mod3/ScrollLock 32, Mod4/Super 64).
 @derive(Copy, std.Eq, std.Show)
 pub struct ModifierState {
     pub depressed: u32
@@ -673,6 +673,8 @@ pub fn evdev_key_from_name(name: str) -> Option<u32> {
         "Alt" | "alt" => .Some(56)
         "Space" | " " => .Some(57)
         "CapsLock" => .Some(58)
+        "NumLock" => .Some(69)
+        "ScrollLock" => .Some(70)
         "Print" | "PrintScreen" => .Some(99)
         "Home" => .Some(102)
         "Up" | "ArrowUp" => .Some(103)
@@ -767,7 +769,8 @@ pub fn evdev_key_from_name(name: str) -> Option<u32> {
 
 /// A US keymap for `wl_keyboard.keymap` (format `xkb_v1`), written out so nothing depends on
 /// `libxkbcommon` or the XKB data files. Keycodes are evdev codes plus 8. The text holds no NUL; the
-/// descriptor sent to the client must end with one, and `size` counts it.
+/// descriptor sent to the client must end with one, and `size` counts it. The three lock indicators
+/// must stay: without one, libxkbcommon answers -1 for its state, which GTK 3 reads as locked.
 pub const MINIMAL_XKB_KEYMAP: str = """
 xkb_keymap {
 xkb_keycodes "bwl" {
@@ -841,6 +844,8 @@ xkb_keycodes "bwl" {
     <FK08> = 74;
     <FK09> = 75;
     <FK10> = 76;
+    <NMLK> = 77;
+    <SCLK> = 78;
     <KP7> = 79;
     <KP8> = 80;
     <KP9> = 81;
@@ -874,9 +879,12 @@ xkb_keycodes "bwl" {
     <LWIN> = 133;
     <RWIN> = 134;
     <MENU> = 147;
+    indicator 1 = "Caps Lock";
+    indicator 2 = "Num Lock";
+    indicator 3 = "Scroll Lock";
 };
 xkb_types "bwl" {
-    virtual_modifiers Alt, Super;
+    virtual_modifiers Alt, Super, NumLock, ScrollLock;
     type "ONE_LEVEL" {
         modifiers = none;
         level_name[Level1] = "Any";
@@ -896,7 +904,7 @@ xkb_types "bwl" {
     };
 };
 xkb_compat "bwl" {
-    virtual_modifiers Alt, Super;
+    virtual_modifiers Alt, Super, NumLock, ScrollLock;
     interpret.useModMapMods = AnyLevel;
     interpret.repeat = False;
     interpret Shift_L + AnyOf(all) { action = SetMods(modifiers=Shift, clearLocks); };
@@ -904,10 +912,15 @@ xkb_compat "bwl" {
     interpret Control_L + AnyOf(all) { action = SetMods(modifiers=Control, clearLocks); };
     interpret Control_R + AnyOf(all) { action = SetMods(modifiers=Control, clearLocks); };
     interpret Caps_Lock + AnyOf(all) { action = LockMods(modifiers=Lock); };
+    interpret Num_Lock + AnyOf(all) { virtualModifier = NumLock; action = LockMods(modifiers=Mod2); };
+    interpret Scroll_Lock + AnyOf(all) { virtualModifier = ScrollLock; action = LockMods(modifiers=Mod3); };
     interpret Alt_L + AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods, clearLocks); };
     interpret Alt_R + AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods, clearLocks); };
     interpret Super_L + AnyOf(all) { virtualModifier = Super; action = SetMods(modifiers=modMapMods, clearLocks); };
     interpret Super_R + AnyOf(all) { virtualModifier = Super; action = SetMods(modifiers=modMapMods, clearLocks); };
+    indicator "Caps Lock" { !allowExplicit; whichModState = Locked; modifiers = Lock; };
+    indicator "Num Lock" { !allowExplicit; whichModState = Locked; modifiers = NumLock; };
+    indicator "Scroll Lock" { !allowExplicit; whichModState = Locked; modifiers = ScrollLock; };
 };
 xkb_symbols "bwl" {
     name[Group1] = "English (US)";
@@ -924,6 +937,8 @@ xkb_symbols "bwl" {
     key <LWIN> { [ Super_L ] };
     key <RWIN> { [ Super_R ] };
     key <CAPS> { [ Caps_Lock ] };
+    key <NMLK> { [ Num_Lock ] };
+    key <SCLK> { [ Scroll_Lock ] };
     key <SPCE> { [ space ] };
     key <TLDE> { [ grave, asciitilde ] };
     key <BKSL> { [ backslash, bar ] };
@@ -1016,6 +1031,8 @@ xkb_symbols "bwl" {
     modifier_map Lock { <CAPS> };
     modifier_map Control { <LCTL>, <RCTL> };
     modifier_map Mod1 { <LALT>, <RALT> };
+    modifier_map Mod2 { <NMLK> };
+    modifier_map Mod3 { <SCLK> };
     modifier_map Mod4 { <LWIN>, <RWIN> };
 };
 };
