@@ -199,6 +199,7 @@ priv struct SubsurfacePlacement {
 priv struct SurfaceChange {
     buffer: BufferAttach
     damage: Vec<Rect>
+    buffer_damage: Vec<Rect>
     frame_callbacks: Vec<u32>
     window_geometry: Option<Rect>
     input_region: Option<InputRegion>
@@ -220,6 +221,7 @@ pub struct SurfaceState {
     pub has_xdg_surface: bool = false
     pub pending_buffer: BufferAttach = .Unchanged
     pub pending_damage: Vec<Rect> = []
+    pub pending_buffer_damage: Vec<Rect> = []
     pub pending_frame_callbacks: Vec<u32> = []
     pub pending_window_geometry: Option<Rect> = .None
     pub pending_input_region: Option<InputRegion> = .None
@@ -228,8 +230,12 @@ pub struct SurfaceState {
     pub committed_buffer: Option<BufferRef> = .None
     /// Grows by one with every applied commit that changed what this surface shows.
     pub damage_seq: u64 = 0
-    /// The client's rectangles from the commit that last raised `damage_seq`.
+    /// The client's rectangles from the commit that last raised `damage_seq`, in surface coordinates. Empty,
+    /// like `last_buffer_damage`, when that commit changed more than its rectangles say: the scale, the
+    /// viewport, or the place or order of the children.
     pub last_damage: Vec<Rect> = []
+    /// The same for the rectangles the client gave in buffer pixels.
+    pub last_buffer_damage: Vec<Rect> = []
     pub frame_callbacks: Vec<u32> = []
     pub window_geometry: Option<Rect> = .None
     pub input_region: InputRegion = .Infinite
@@ -392,11 +398,19 @@ pub fn SurfaceTable.attach(mut t: SurfaceTable, id: SurfaceId, buf: Option<Buffe
     }
 }
 
-/// Adds a damaged rectangle to the next commit. An empty one is legal and says nothing.
+/// Adds a damaged rectangle, in surface coordinates, to the next commit. An empty one is legal and says nothing.
 pub fn SurfaceTable.damage(mut t: SurfaceTable, id: SurfaceId, rect: Rect) fails { SurfaceError } {
     let at = t.index_of(id)?
     if rect.width > 0 && rect.height > 0 {
         t.surfaces[at].pending_damage.push(rect)
+    }
+}
+
+/// [[SurfaceTable.damage]] for a rectangle in buffer pixels.
+pub fn SurfaceTable.damage_buffer(mut t: SurfaceTable, id: SurfaceId, rect: Rect) fails { SurfaceError } {
+    let at = t.index_of(id)?
+    if rect.width > 0 && rect.height > 0 {
+        t.surfaces[at].pending_buffer_damage.push(rect)
     }
 }
 
@@ -893,6 +907,7 @@ priv fn SurfaceTable.take_pending(mut t: SurfaceTable, at: u64) -> SurfaceChange
     SurfaceChange {
         buffer: std.mem.replace(mut t.surfaces[at].pending_buffer, .Unchanged),
         damage: std.mem.replace(mut t.surfaces[at].pending_damage, []),
+        buffer_damage: std.mem.replace(mut t.surfaces[at].pending_buffer_damage, []),
         frame_callbacks: std.mem.replace(mut t.surfaces[at].pending_frame_callbacks, []),
         window_geometry: std.mem.replace(mut t.surfaces[at].pending_window_geometry, .None),
         input_region: std.mem.replace(mut t.surfaces[at].pending_input_region, .None),
@@ -994,9 +1009,12 @@ priv fn surface_apply(mut s: SurfaceState, move change: SurfaceChange, moved: bo
     s.buffer_scale = scale
     s.viewport = viewport
 
-    if swapped || (buffer.is_some() && (restacked || resized || !change.damage.is_empty())) {
+    let drawn = !change.damage.is_empty() || !change.buffer_damage.is_empty()
+    if swapped || (buffer.is_some() && (restacked || resized || drawn)) {
         s.damage_seq += 1
-        s.last_damage = change.damage.clone()
+        let told = !restacked && !resized
+        s.last_damage = if told { change.damage.clone() } else { [] }
+        s.last_buffer_damage = if told { change.buffer_damage.clone() } else { [] }
         out.damaged = true
     }
     if change.window_geometry.is_some() {
@@ -1034,6 +1052,7 @@ priv fn surface_merge(move first: SurfaceChange, move second: SurfaceChange, com
         merged.viewport = second.viewport
     }
     merged.damage.append_copy(second.damage)
+    merged.buffer_damage.append_copy(second.buffer_damage)
     merged.frame_callbacks.append_copy(second.frame_callbacks)
     merged.below = second.below
     merged.above = second.above
@@ -1129,6 +1148,7 @@ priv fn surface_drop_child(mut s: SurfaceState, id: SurfaceId, was_shown: bool) 
     if was_shown {
         s.damage_seq += 1
         s.last_damage.clear()
+        s.last_buffer_damage.clear()
     }
 }
 

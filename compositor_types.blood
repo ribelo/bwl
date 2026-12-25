@@ -57,7 +57,7 @@ pub enum CompositorEvent {
     WindowUnmapped { surface: SurfaceId, client: ClientId }
     WindowTitleChanged { surface: SurfaceId, title: str }
     WindowAppIdChanged { surface: SurfaceId, app_id: str }
-    WindowDamaged { surface: SurfaceId, damage_seq: u64 }
+    WindowDamaged { surface: SurfaceId, damage_seq: u64, rects: Vec<Rect> }
     /// Pass-through poll event for external fds/wakers registered on the shared `std.sys.Poller`.
     External { event: std.sys.PollEvent }
 }

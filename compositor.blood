@@ -96,6 +96,13 @@ priv struct SurfaceRec {
     damage_seq: u64 = 0
 }
 
+/// A surface as `WindowDamaged` last covered it: its own `damage_seq` and its size, zero without content.
+@derive(Copy)
+priv struct DrawnRec {
+    seq: u64 = 0
+    extent: SurfaceExtent = SurfaceExtent { width: 0, height: 0 }
+}
+
 /// A `wl_buffer` and its owner. `obj` is `0` once the client destroyed it; the pixels stay until no
 /// surface uses them.
 @derive(Copy)
@@ -256,6 +263,8 @@ pub linear struct Compositor {
     priv frame_queue: Vec<SurfaceId>
     /// When each surface's frame callbacks last fired, by `SurfaceId`.
     priv frame_times: Map<u64, u32>
+    /// What [[Compositor.take_damage]] last reported of each surface, by `SurfaceId`.
+    priv drawn: Map<u64, DrawnRec>
     /// What happened during [[Compositor.read_client_clipboard]], for the next step to report.
     priv backlog: Vec<CompositorEvent>
 }
@@ -295,6 +304,7 @@ pub fn Compositor.bind(path: str, config: CompositorConfig, mut poller: std.sys.
         events: [],
         frame_queue: [],
         frame_times: Map.new(),
+        drawn: Map.new(),
         backlog: [],
     }
 }
@@ -1396,8 +1406,9 @@ priv fn Compositor.on_surface(mut c: Compositor, at: Target, q: bwl.proto.waylan
             c.check(rec, try c.surfaces.attach(surface, attached, x, y))?
             c.reap_buffers()
         }
-        .Damage { x, y, width, height } | .DamageBuffer { x, y, width, height } =>
-            c.check(rec, try c.surfaces.damage(surface, Rect { x, y, width, height }))?
+        .Damage { x, y, width, height } => c.check(rec, try c.surfaces.damage(surface, Rect { x, y, width, height }))?
+        .DamageBuffer { x, y, width, height } =>
+            c.check(rec, try c.surfaces.damage_buffer(surface, Rect { x, y, width, height }))?
         .Frame(callback) => {
             c.add_object(at.client, callback, bwl.proto.wayland.WL_CALLBACK_INTERFACE, 1, 0)?
             c.check(rec, try c.surfaces.add_frame_callback(surface, callback))?
@@ -1483,6 +1494,7 @@ priv fn Compositor.after_commit(mut c: Compositor, surface: SurfaceId, move outc
 /// Reports a window that got its first content, and gives it its client's focus.
 priv fn Compositor.announce_window(mut c: Compositor, rec: SurfaceRec, mut out: Vec<CompositorEvent>) needs { SocketIo } {
     c.put_rec(SurfaceRec { announced: true, ..rec })
+    c.drawn.remove(rec.surface.raw)
     if c.surfaces.get_view(rec.surface) is .Some(state) {
         if state.toplevel is .Some(toplevel) {
             out.push(.WindowMapped {
@@ -1526,9 +1538,108 @@ priv fn Compositor.damage_window(mut c: Compositor, surface: SurfaceId, mut out:
     let .Some(window) = c.window_of(surface) else { return }
     let .Some(rec) = c.recs.lookup(window.raw) else { return }
     if !rec.announced { return }
+    let rects = c.take_damage(window, surface)
     rec.damage_seq += 1
     c.put_rec(rec)
-    out.push(.WindowDamaged { surface: window, damage_seq: rec.damage_seq })
+    out.push(.WindowDamaged { surface: window, damage_seq: rec.damage_seq, rects: move rects })
+}
+
+/// What changed in `window` since the last call, after a change of `surface` and its sub-surfaces, seen from the
+/// root surface's corner. A surface that appeared or changed size counts whole. The whole root surface is added
+/// when a change has no rectangles that tell of it, as when a surface went or moved.
+priv fn Compositor.take_damage(mut c: Compositor, window: SurfaceId, surface: SurfaceId) -> Vec<Rect> {
+    let nothing = SurfaceExtent { width: 0, height: 0 }
+    let vague = false
+    // What hangs on a surface that appears appears with it, however long ago it was drawn.
+    let todo: Vec<(SurfaceId, bool)> = [(surface, false)]
+    while todo.try_pop() is .Some((id, revealed)) {
+        let .Some(state) = c.surfaces.get_view(id) else { continue }
+        let last = c.drawn.lookup(id.raw) ?? DrawnRec {}
+        let shown = state.committed_buffer.is_some()
+        let changed = state.damage_seq != last.seq
+        let fresh = revealed || (shown && last.extent == nothing)
+        if !fresh && changed && (!shown || (state.last_damage.is_empty() && state.last_buffer_damage.is_empty())) {
+            vague = true
+        }
+        let seq = state.damage_seq
+        let children: Vec<SurfaceId> = []
+        surface_push_children(state, mut children)
+        for child in children { todo.push((child, fresh)) }
+        if !shown {
+            c.drawn.insert(id.raw, DrawnRec { seq })
+        } else if fresh {
+            c.drawn.remove(id.raw)
+        }
+    }
+    let rects: Vec<Rect> = []
+    let root = nothing
+    for layer in c.surfaces.collect_window_layers(window) {
+        let .Some(state) = c.surfaces.get_view(layer.surface) else { continue }
+        let last = c.drawn.lookup(layer.surface.raw) ?? DrawnRec {}
+        let .Some((buffer_w, buffer_h)) = c.buffer_size(layer.buffer) else { continue }
+        let extent = surface_extent(state, buffer_w, buffer_h)
+        if layer.surface == window { root = extent }
+        if state.damage_seq == last.seq { continue }
+        if extent != last.extent {
+            // A child that shrank also uncovers what it left; a window that shrank has nothing there.
+            let old = if layer.surface == window { nothing } else { last.extent }
+            let width = std.num.max(extent.width, old.width).to_i64()
+            let height = std.num.max(extent.height, old.height).to_i64()
+            push_damage(mut rects, layer, (0, width), (0, height))
+        } else {
+            let (width, height) = (extent.width.to_i64(), extent.height.to_i64())
+            for r in state.last_damage {
+                push_damage(mut rects, layer, clip_span(r.x, r.width, width), clip_span(r.y, r.height, height))
+            }
+            let v = state.viewport
+            for r in state.last_buffer_damage {
+                let across = buffer_span(r.x, r.width, state.buffer_scale, (v.has_source, v.src_x, v.src_w), (v.has_dest, buffer_w), width)
+                let down = buffer_span(r.y, r.height, state.buffer_scale, (v.has_source, v.src_y, v.src_h), (v.has_dest, buffer_h), height)
+                push_damage(mut rects, layer, across, down)
+            }
+        }
+        let seq = state.damage_seq
+        c.drawn.insert(layer.surface.raw, DrawnRec { seq, extent })
+    }
+    if (vague || rects.is_empty()) && root.width > 0 && root.height > 0 {
+        rects.push(Rect { x: 0, y: 0, width: root.width.to_i32(), height: root.height.to_i32() })
+    }
+    rects
+}
+
+/// Adds the part of `layer` between the given edges, unless it is empty.
+priv fn push_damage(mut rects: Vec<Rect>, layer: RenderLayer, across: (i64, i64), down: (i64, i64)) {
+    if across.1 > across.0 && down.1 > down.0 {
+        rects.push(Rect {
+            x: surface_clamp_i32(layer.x.to_i64() + across.0),
+            y: surface_clamp_i32(layer.y.to_i64() + down.0),
+            width: surface_clamp_i32(across.1 - across.0),
+            height: surface_clamp_i32(down.1 - down.0),
+        })
+    }
+}
+
+/// The edges of `length` from `start` within `0..limit`. In 64 bits, since both are the client's.
+priv fn clip_span(start: i32, length: i32, limit: i64) -> (i64, i64) {
+    let from = start.to_i64()
+    (std.num.clamp(from, 0, limit), std.num.clamp(from + length.to_i64(), 0, limit))
+}
+
+/// The edges, along one axis of a surface `extent` long, of what shows the buffer pixels `length` from `start`,
+/// rounded outwards. `source` is the viewport's, if set; `dest` is whether it sets a size, and the buffer's
+/// pixels. No product here reaches 64 bits: what is multiplied by `extent` is first clipped to 32.
+priv fn buffer_span(start: i32, length: i32, scale: i32, source: (bool, Fixed, Fixed), dest: (bool, u32), extent: i64) -> (i64, i64) {
+    let (from, to) = (start.to_i64(), start.to_i64() + length.to_i64())
+    let per_unit = scale.to_i64()
+    let span = if dest.0 { dest.1.to_i64() } else { extent * per_unit }
+    if source.0 {
+        // In 256ths of a surface unit before the viewport, as the source is given.
+        from = std.num.max(from, 0) * 256 / per_unit - source.1.raw.to_i64()
+        to = (std.num.max(to, 0) * 256 + per_unit - 1) / per_unit - source.1.raw.to_i64()
+        span = source.2.raw.to_i64()
+    }
+    if span <= 0 { return (0, 0) }
+    (std.num.clamp(from, 0, span) * extent / span, (std.num.clamp(to, 0, span) * extent + span - 1) / span)
 }
 
 /// The toplevel at the root of `surface`'s tree of sub-surfaces and popups.
@@ -1861,6 +1972,7 @@ priv fn Compositor.retire_surface(mut c: Compositor, surface: SurfaceId, mut out
     released.append_move(c.surfaces.take_orphaned_buffers())
     c.recs.remove(surface.raw)
     c.frame_times.remove(surface.raw)
+    c.drawn.remove(surface.raw)
     c.drop_dead_grabs()
     c.release_buffers(released)
     for callback in callbacks {

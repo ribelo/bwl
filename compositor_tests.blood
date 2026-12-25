@@ -384,7 +384,7 @@ test "compositor: two clients are focused at once, share the clipboard, and leav
         assert windows.len() == 2
         let (id_a, id_b) = (windows[0], windows[1])
         assert seen.contains(.WindowMapped { surface: id_a, client: ClientId { raw: 1 }, app_id: "peer", title: "A" })
-        assert seen.contains(.WindowDamaged { surface: id_a, damage_seq: 1 })
+        assert seen.contains(.WindowDamaged { surface: id_a, damage_seq: 1, rects: [Rect { x: 0, y: 0, width: 4, height: 2 }] })
         assert peer_arg(a, 40, bwl.proto.wayland.WL_CALLBACK_EVT_DONE, 0)? == PEER_NOW_MS
 
         // Both hold keyboard and text-input focus, and neither was told to let go.
@@ -495,7 +495,9 @@ test "compositor: sub-surfaces and popups are placed, counted, moved and capture
         let before = c.windows()[0].damage_seq
         peer_turn(mut c, mut poller, mut seen)?
         // A popup's content is a change of its window.
-        assert seen == [CompositorEvent.WindowDamaged { surface: window, damage_seq: before + 1 }]
+        assert seen == [CompositorEvent.WindowDamaged {
+            surface: window, damage_seq: before + 1, rects: [Rect { x: 10, y: 10, width: 3, height: 2 }],
+        }]
         let snapshot = c.windows()[0]
         assert snapshot.popup_count == 1 && snapshot.subsurface_count == 1 && snapshot.width == 10
 
@@ -537,6 +539,230 @@ test "compositor: sub-surfaces and popups are placed, counted, moved and capture
         assert c.windows()[0].popup_count == 0
         assert peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
     }
+}
+
+/// Damages `rects` of `surface`, in its own coordinates, without committing.
+priv fn peer_damage(p: TestPeer, surface: u32, rects: Vec<Rect>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            for r in rects {
+                bwl.proto.wayland.encode_wl_surface_damage(mut w, surface, r.x, r.y, r.width, r.height)?
+            }
+        }
+    }?
+}
+
+priv fn peer_attach(p: TestPeer, surface: u32, buffer: Option<u32>) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_attach(mut w, surface, buffer, 0, 0) }?
+}
+
+/// Lets the compositor handle what was sent; the rectangles of each damage it reports.
+priv fn peer_damage_seen(mut c: Compositor, mut poller: std.sys.Poller) -> Vec<Vec<Rect>>
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    let seen: Vec<CompositorEvent> = []
+    peer_turn(mut c, mut poller, mut seen)?
+    let out: Vec<Vec<Rect>> = []
+    for event in seen {
+        if event is .WindowDamaged { rects, .. } { out.push(rects.clone()) }
+    }
+    out
+}
+
+@timeout(ms: 20000)
+test "compositor: a window's damage is what the client said, within the window, or all of it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "damage")?
+        peer_buffer(p, c"bwl-comp-damage", 30, 100, 80, 0xff0000ff)?
+        peer_buffer(p, c"bwl-comp-damage", 32, 100, 80, 0xff00ff00)?
+        peer_buffer(p, c"bwl-comp-damage", 34, 60, 50, 0xffff0000)?
+        peer_buffer(p, c"bwl-comp-damage", 36, 40, 20, 0xffff0000)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        let full = Rect { x: 0, y: 0, width: 100, height: 80 }
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+
+        // Verbatim, with or without a new buffer.
+        let part = Rect { x: 10, y: 20, width: 30, height: 40 }
+        let corner = Rect { x: 1, y: 2, width: 3, height: 4 }
+        peer_damage(p, win.surface, [part])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[part]]
+        peer_attach(p, win.surface, .Some(33))?
+        peer_damage(p, win.surface, [part, corner])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[part, corner]]
+
+        // Clipped at every edge; what lies outside is dropped unless nothing is left.
+        let limit = std.i32.MAX
+        let outside = Rect { x: 100, y: 0, width: 5, height: 5 }
+        peer_damage(p, win.surface, [Rect { x: 0, y: 0, width: limit, height: limit }])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+        peer_damage(p, win.surface, [
+            Rect { x: -5, y: -6, width: 10, height: 10 }, outside, Rect { x: 90, y: 70, width: limit, height: limit },
+        ])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[
+            Rect { x: 0, y: 0, width: 5, height: 4 }, Rect { x: 90, y: 70, width: 10, height: 10 },
+        ]]
+        peer_damage(p, win.surface, [outside])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+
+        // A buffer without a rectangle may differ anywhere. A commit that changes nothing is not reported.
+        peer_attach(p, win.surface, .Some(31))?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)?.is_empty()
+
+        // At scale 2 the window is half as large, and buffer pixels count half, rounded outwards.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_set_buffer_scale(mut w, win.surface, 2) }?
+        peer_damage(p, win.surface, [corner])?
+        peer_commit(p, win.surface)?
+        let half = Rect { x: 0, y: 0, width: 50, height: 40 }
+        let resized = peer_damage_seen(mut c, mut poller)?
+        assert resized.len() == 1 && resized[0].all({ r => r == half }) && !resized[0].is_empty()
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_damage_buffer(mut w, win.surface, 10, 21, 31, 40) }?
+        peer_damage(p, win.surface, [corner])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[corner, Rect { x: 5, y: 10, width: 16, height: 21 }]]
+    }
+}
+
+@timeout(ms: 20000)
+test "compositor: damage of sub-surfaces and popups is placed in their window" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("c")?
+        defer short_dir_close(move dir)
+        let path = short_dir_join(dir, "wl")
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = peer_connect(path)?
+        defer peer_close(mut p)
+        peer_bind_all(p)?
+        let win = peer_toplevel(p, 20, "damage")?
+        peer_buffer(p, c"bwl-comp-damage", 30, 100, 80, 0xff0000ff)?
+        peer_buffer(p, c"bwl-comp-damage", 32, 100, 80, 0xff00ff00)?
+        peer_buffer(p, c"bwl-comp-damage", 34, 60, 50, 0xffff0000)?
+        peer_buffer(p, c"bwl-comp-damage", 36, 40, 20, 0xffff0000)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, win.surface, win.xdg, 31)?
+        let full = Rect { x: 0, y: 0, width: 100, height: 80 }
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+
+        // A synchronized child, its damage reported with its parent's.
+        peer_subsurface(p, 50, win.surface, 20, 10)?
+        peer_draw(p, 50, 37)?
+        assert peer_damage_seen(mut c, mut poller)?.is_empty()
+        peer_commit(p, win.surface)?
+        let child = Rect { x: 20, y: 10, width: 40, height: 20 }
+        assert peer_damage_seen(mut c, mut poller)? == [[child, full]]
+        peer_damage(p, 50, [Rect { x: 3, y: 4, width: 5, height: 6 }])?
+        peer_commit(p, 50)?
+        let corner = Rect { x: 0, y: 0, width: 1, height: 1 }
+        peer_damage(p, win.surface, [corner])?
+        peer_commit(p, win.surface)?
+        let inner = Rect { x: 23, y: 14, width: 5, height: 6 }
+        assert peer_damage_seen(mut c, mut poller)? == [[corner, inner]]
+        // Alone, it does not bring back its parent's old damage.
+        peer_damage(p, 50, [Rect { x: 3, y: 4, width: 5, height: 6 }])?
+        peer_commit(p, 50)?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[inner]]
+        // Moving it, or taking its content away, uncovers what no rectangle tells of.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_subsurface_set_position(mut w, 51, 30, 10) }?
+        peer_damage(p, win.surface, [corner])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+        peer_attach(p, 50, .None)?
+        peer_commit(p, 50)?
+        peer_damage(p, win.surface, [corner])?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[corner, full]]
+
+        // A grandchild drawn before its parent has content appears with it, whole.
+        peer_subsurface(p, 55, 50, 5, 5)?
+        peer_draw(p, 55, 37)?
+        peer_commit(p, 50)?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+        peer_draw(p, 50, 37)?
+        peer_commit(p, win.surface)?
+        assert peer_damage_seen(mut c, mut poller)? == [[
+            Rect { x: 30, y: 10, width: 40, height: 20 }, Rect { x: 35, y: 15, width: 40, height: 20 },
+        ]]
+
+        // A popup, partly outside its window.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, 60) }?
+        peer_popup(p, 60, 61, win.xdg, 50, 40)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, 60, 62, 35)?
+        assert peer_damage_seen(mut c, mut poller)? == [[Rect { x: 50, y: 40, width: 60, height: 50 }]]
+        peer_damage(p, 60, [Rect { x: 1, y: 2, width: 3, height: 4 }])?
+        peer_commit(p, 60)?
+        assert peer_damage_seen(mut c, mut poller)? == [[Rect { x: 51, y: 42, width: 3, height: 4 }]]
+        peer_attach(p, 60, .None)?
+        peer_commit(p, 60)?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+        peer_commit(p, 60)?
+        peer_turn(mut c, mut poller, mut seen)?
+        peer_read(mut p)?
+        peer_show(p, 60, 62, 35)?
+        assert peer_damage_seen(mut c, mut poller)? == [[Rect { x: 50, y: 40, width: 60, height: 50 }]]
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.xdg_shell.encode_xdg_popup_destroy(mut w, 63)?
+                bwl.proto.xdg_shell.encode_xdg_surface_destroy(mut w, 62)?
+                bwl.proto.wayland.encode_wl_surface_destroy(mut w, 60)?
+            }
+        }?
+        assert peer_damage_seen(mut c, mut poller)? == [[full]]
+        assert peer_read(mut p)? && peer_count(p, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+    }
+}
+
+test "compositor: buffer damage follows the scale and the viewport, for any numbers" {
+    let zero = Fixed { raw: 0 }
+    // Scale alone, then a destination that doubles the buffer.
+    assert buffer_span(10, 31, 2, (false, zero, zero), (false, 100), 50) == (5, 21)
+    assert buffer_span(10, 20, 1, (false, zero, zero), (true, 100), 200) == (20, 60)
+    // A crop of 5..55, shown at its size and then twice as large; what lies outside is empty.
+    let crop = (true, Fixed.from_int(5), Fixed.from_int(50))
+    assert buffer_span(10, 20, 1, crop, (false, 100), 50) == (5, 25)
+    assert buffer_span(10, 20, 1, crop, (true, 100), 100) == (10, 50)
+    assert buffer_span(0, 5, 1, crop, (true, 100), 100) == (0, 0)
+    assert buffer_span(20, 41, 2, crop, (true, 200), 100) == (10, 51)
+    let (low, high) = (std.i32.MIN, std.i32.MAX)
+    let all = high.to_i64()
+    assert buffer_span(0, high, 1, (false, zero, zero), (true, high.to_u32()), all) == (0, all)
+    assert buffer_span(low, high, 1, (false, zero, zero), (true, high.to_u32()), all) == (0, 0)
+    assert buffer_span(high, high, 1, (true, zero, Fixed { raw: high }), (true, high.to_u32()), all) == (all, all)
+    assert buffer_span(0, high, high, (true, zero, Fixed { raw: 1 }), (true, 1), all) == (0, all)
+    assert buffer_span(0, 1, 1, (false, zero, zero), (false, 0), 0) == (0, 0)
 }
 
 /// Asserts that the pointer last entered `surface`, at the whole coordinates `(x, y)`.
