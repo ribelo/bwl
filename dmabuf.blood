@@ -185,7 +185,8 @@ priv fn linear_import(spec: DmabufSpec) -> LinearBuffer needs { ScmSys } fails {
     if spec.flags & ~LINEAR_FLAGS != 0 { fail .ImportFailed { detail: "unsupported flags ${spec.flags}" } }
     if spec.planes.len() != 1 { fail .InvalidPlane }
     let plane = spec.planes[0]
-    if plane.modifier != DRM_FORMAT_MOD_LINEAR && plane.modifier != DRM_FORMAT_MOD_INVALID { fail .UnsupportedFormat }
+    // DRM_FORMAT_MOD_INVALID says that the layout is unknown, not that it is linear.
+    if plane.modifier != DRM_FORMAT_MOD_LINEAR { fail .UnsupportedFormat }
     if plane.plane_idx != 0 || plane.fd < 0 || plane.stride.to_u64() < width * 4 { fail .InvalidPlane }
     let last = plane.offset.to_u64() + (height - 1) * plane.stride.to_u64()
     if last > std.u32.MAX.to_u64() { fail .InvalidPlane }

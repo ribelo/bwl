@@ -1,0 +1,162 @@
+/// World contracts without a display server, poller, or GPU.
+namespace bwl
+
+test "WorldConfig keeps hidden pacing distinct from projection and output geometry" {
+    let agent = WorldConfig {
+        id: WorldId { raw: 2 }, kind: .Agent, socket_name: "wayland-2", seat_name: "seat2",
+        focus_policy: .PerClientSpoofed, hidden_pacing: .TimerPaced {}, globals: GlobalScopePolicy.agent(),
+        initial_outputs: [OutputDescriptor { id: 1, name: "AGENT-1", width: 1920, height: 1080, synthetic: true }],
+    }
+    let human = WorldConfig {
+        id: WorldId { raw: 1 }, kind: .Human, socket_name: "wayland-1", seat_name: "seat1",
+        focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: GlobalScopePolicy.human(),
+    }
+    assert human.id != agent.id
+    assert agent.visible_pacing is .VblankDriven && human.visible_pacing is .VblankDriven
+    assert agent.hidden_pacing == .TimerPaced { interval_ms: 16 }
+    assert human.hidden_pacing == .HiddenHuman { interval_ms: 1000, send_suspended: true }
+    assert human.initial_outputs.is_empty()
+    assert agent.initial_outputs[0].scale_x120 == 120 && agent.initial_outputs[0].refresh_mhz == 60000
+    assert agent.initial_outputs[0].synthetic
+}
+
+test "World global presets reserve only physical desktop controls and foreign toplevels for humans" {
+    let human = GlobalScopePolicy.human()
+    let agent = GlobalScopePolicy.agent()
+    let shared: Vec<GlobalClass> = [
+        .Core, .XdgShell, .Dmabuf, .Syncobj, .Seat, .DataDevice, .DataControl, .Screencopy,
+        .ImageCopyCapture, .VirtualKeyboard, .VirtualPointer,
+    ]
+    let desktop: Vec<GlobalClass> = [.LayerShell, .SessionLock, .InputMethod, .OutputControl, .ForeignToplevel]
+    for global in shared { assert human.allows(global) && agent.allows(global) }
+    for global in desktop { assert human.allows(global) && !agent.allows(global) }
+}
+
+test "Client quotas allow the exact limit and reject each excess independently" {
+    let quota = ClientQuota { max_objects: 100, max_surfaces: 3, max_dmabuf_planes: 8 }
+    quota.check_usage(ClientUsage { objects: 100, surfaces: 3, pending_outbound_bytes: MAX_TX_BACKLOG, dmabuf_planes: 8 })?
+    assert (try quota.check_usage(ClientUsage { objects: 101 })) == .Err(.Objects)
+    assert (try quota.check_usage(ClientUsage { surfaces: 4 })) == .Err(.Surfaces)
+    assert (try quota.check_usage(ClientUsage { pending_outbound_bytes: std.u64.MAX })) == .Err(.PendingOutboundBytes)
+    assert (try quota.check_usage(ClientUsage { dmabuf_planes: 9 })) == .Err(.DmabufPlanes)
+}
+
+priv fn acquire_commit(surface: SurfaceId, commit_seq: u64, eventfd: i32) -> PendingCommit {
+    PendingCommit {
+        surface, commit_seq,
+        blocker: .SyncobjAcquire { point: SyncPoint { timeline_id: 8, point: 1, eventfd } },
+        release_point: .Some(SyncPoint { timeline_id: 8, point: 2 }),
+    }
+}
+
+test "CommitQueue never lets another surface or a later ready commit unblock an acquire" {
+    let q = CommitQueue.new()
+    let a = SurfaceId { raw: 1 }
+    let b = SurfaceId { raw: 2 }
+    let first = acquire_commit(a, 1, 21)
+    first.ready = true
+    q.enqueue(move first)
+    q.enqueue(PendingCommit { surface: a, commit_seq: 2 })
+    q.enqueue(acquire_commit(b, 1, 22))
+    q.mark_signaled(22)
+    assert q.drain_ready(a).is_empty()
+    assert [c.commit_seq for c in q.drain_ready(b)] == [1]
+    q.mark_signaled(-1)
+    q.mark_signaled(99)
+    assert q.drain_ready(a).is_empty()
+    q.mark_signaled(21)
+    q.mark_signaled(21)
+    let ready = q.drain_ready(a)
+    assert [c.commit_seq for c in ready] == [1, 2]
+    assert ready[0].ready && ready[1].ready
+    assert ready[0].release_point == .Some(SyncPoint { timeline_id: 8, point: 2 })
+    assert q.drain_ready(a).is_empty() && q.drain_ready(b).is_empty()
+}
+
+test "CommitQueue drains only the contiguous prefix for every order of three acquire notifications" {
+    let surface = SurfaceId { raw: 3 }
+    let orders: Vec<Vec<i32>> = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+    for order in orders {
+        let q = CommitQueue.new()
+        q.enqueue(PendingCommit { surface, commit_seq: 0 })
+        for i in 0..3 { q.enqueue(acquire_commit(surface, i + 1, i.to_i32())) }
+        assert [c.commit_seq for c in q.drain_ready(surface)] == [0]
+        let signaled: Vec<i32> = []
+        let next: u64 = 0
+        for fd in order {
+            signaled.push(fd)
+            q.mark_signaled(fd)
+            for commit in q.drain_ready(surface) {
+                assert signaled.contains(next.to_i32()) && commit.commit_seq == next + 1 && commit.ready
+                next += 1
+            }
+            assert !signaled.contains(next.to_i32())
+        }
+        assert next == 3 && q.drain_ready(surface).is_empty()
+    }
+}
+
+/// The measured 256x256 XR24 GBM/Vulkan allocation, not a claim about scanout support.
+priv fn measured_image() -> DmaBufDesc {
+    DmaBufDesc {
+        width: 256, height: 256, fourcc: DRM_FORMAT_XRGB8888, sync_mode: .ExplicitSyncobj,
+        planes: [DmaBufPlaneDesc { fd: 34, stride: 1024, offset: 0, modifier: 0x0300_0000_0060_6014 }],
+    }
+}
+
+test "DmaBufDesc accepts block-linear and explicit linear but never guesses an invalid modifier" {
+    let desc = measured_image()
+    desc.validate([262144])?
+    desc.sync_mode = .ImplicitLegacy
+    desc.planes[0].modifier = DRM_FORMAT_MOD_LINEAR
+    desc.validate([262144])?
+    desc.planes[0].modifier = DRM_FORMAT_MOD_INVALID
+    assert (try desc.validate([262144])) == .Err(.InvalidModifier)
+}
+
+test "DmaBufDesc rejects empty images, missing or extra sizes, invalid descriptors and zero stride" {
+    let desc = measured_image()
+    desc.width = 0
+    assert (try desc.validate([262144])) == .Err(.ZeroSize)
+    desc.width = 256
+    desc.height = 0
+    assert (try desc.validate([262144])) == .Err(.ZeroSize)
+    desc.height = 256
+    assert (try desc.validate([])) == .Err(.PlaneCount)
+    assert (try desc.validate([262144, 262144])) == .Err(.PlaneCount)
+    desc.planes[0].fd = -1
+    assert (try desc.validate([262144])) == .Err(.InvalidPlane)
+    desc.planes[0].fd = 0
+    desc.planes[0].stride = 0
+    assert (try desc.validate([262144])) == .Err(.InvalidPlane)
+    desc.planes.clear()
+    assert (try desc.validate([])) == .Err(.PlaneCount)
+}
+
+test "DmaBufDesc checks offset and every plane against its own file size" {
+    let desc = measured_image()
+    let second = desc.planes[0]
+    second.offset = 8
+    second.fd = 35
+    desc.planes.push(second)
+    desc.validate([262144, 262152])?
+    assert (try desc.validate([262144, 262151])) == .Err(.OutOfBounds)
+    assert (try desc.validate([262144, 7])) == .Err(.OutOfBounds)
+    desc.planes[1].modifier = DRM_FORMAT_MOD_INVALID
+    assert (try desc.validate([262144, 262152])) == .Err(.InvalidModifier)
+    desc.planes[1].modifier = DRM_FORMAT_MOD_LINEAR
+    assert (try desc.validate([262144, 262152])) == .Err(.InvalidModifier)
+    desc.planes = Vec.filled(5, second)
+    assert (try desc.validate([262152, 262152, 262152, 262152, 262152])) == .Err(.PlaneCount)
+}
+
+test "DmaBufDesc validates the full u32 offset, stride and height domain without wrapping" {
+    let desc = measured_image()
+    desc.planes[0].offset = std.u32.MAX
+    desc.planes[0].stride = std.u32.MAX
+    desc.height = std.u32.MAX
+    let end: u64 = 0xffff_ffff_0000_0000
+    desc.validate([end])?
+    assert (try desc.validate([end - 1])) == .Err(.OutOfBounds)
+    assert (try desc.validate([0])) == .Err(.OutOfBounds)
+}

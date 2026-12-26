@@ -46,11 +46,7 @@ test "DmabufBackend.Linear reads all four formats, padded and upside down, as st
         for (format, top, bottom) in cases {
             for inverted in [false, true] {
                 let spec = linear_spec(raw, format, 2, 2, 4, 12)
-                // A client that names no modifier means a linear one here.
-                if inverted {
-                    spec.flags = DMABUF_FLAG_Y_INVERT
-                    spec.planes[0].modifier = DRM_FORMAT_MOD_INVALID
-                }
+                if inverted { spec.flags = DMABUF_FLAG_Y_INVERT }
                 let id = DmabufBackend.import_buffer(spec)?
                 let wanted = if inverted { bottom.clone() } else { top.clone() }
                 wanted.append_copy(if inverted { top } else { bottom })
@@ -75,6 +71,9 @@ test "DmabufBackend.Linear refuses what it cannot read, and a file cut short lat
         assert (try DmabufBackend.import_buffer(DmabufSpec { format: 0x3231_564e, ..good.clone() })) == unsupported
         let tiled = good.clone()
         tiled.planes[0].modifier = 0x0100_0000_0000_0001
+        assert (try DmabufBackend.import_buffer(tiled)) == unsupported
+        // An unknown layout is never taken for a linear one.
+        tiled.planes[0].modifier = DRM_FORMAT_MOD_INVALID
         assert (try DmabufBackend.import_buffer(tiled)) == unsupported
         assert (try DmabufBackend.import_buffer(DmabufSpec { planes: [], ..good.clone() })) == bad_plane
         let two = good.clone()

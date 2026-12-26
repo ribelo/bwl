@@ -1,0 +1,1257 @@
+/// Tests for several Worlds in one [[Compositor]]: isolation, permitted globals, moving clients, quotas,
+/// commits behind acquire points, and random requests that may only ever end their own client.
+namespace bwl
+
+priv const HUMAN: WorldId = WorldId { raw: 1 }
+priv const AGENT_A: WorldId = WorldId { raw: 2 }
+priv const AGENT_B: WorldId = WorldId { raw: 3 }
+
+priv const TEXT: str = "text/plain;charset=utf-8"
+
+priv fn screen(id: u32, name: str) -> OutputDescriptor {
+    OutputDescriptor { id, name: name.clone(), width: 800, height: 600, physical_w_mm: 300, physical_h_mm: 200 }
+}
+
+/// A person's World that shows no window until told, or an agent's, on the socket `name` with one output.
+priv fn world_config(id: WorldId, kind: WorldKind, name: str) -> WorldConfig {
+    WorldConfig {
+        id, kind,
+        socket_name: name.clone(),
+        seat_name: "seat-$name",
+        focus_policy: .PerClientSpoofed,
+        hidden_pacing: if kind is .Human { .HiddenHuman {} } else { .TimerPaced {} },
+        globals: if kind is .Human { GlobalScopePolicy.human() } else { GlobalScopePolicy.agent() },
+        initial_outputs: [screen(1, "$name-1")],
+    }
+}
+
+/// Opens the person's World and both agents' in the directory `dir`.
+priv fn open_worlds(dir: str, quota: ClientQuota, mut poller: std.sys.Poller) -> Compositor
+    needs { std.sys.Poll, std.sys.Random, std.sys.Fs, SocketIo, DmabufBackend } fails { std.sys.IoError, CompositorError } {
+    let c = Compositor.new(CompositorConfig { socket_dir: dir.clone(), client_quota: quota })?
+    let added = try {
+        c.add_world(mut poller, world_config(HUMAN, .Human, "human"))?
+        c.add_world(mut poller, world_config(AGENT_A, .Agent, "a"))?
+        c.add_world(mut poller, world_config(AGENT_B, .Agent, "b"))?
+    }
+    if added is .Err(e) {
+        Compositor.close(move c, mut poller)
+        fail e
+    }
+    c
+}
+
+/// The globals the peer's registry holds now, in order.
+priv fn live_globals(p: TestPeer) -> Vec<(u32, str, u32)> fails { WireError } {
+    let live: Vec<(u32, str, u32)> = []
+    for e in p.log {
+        if e.obj != PEER_REGISTRY { continue }
+        let r = WireReader.begin(e.frame, 0, 0)?
+        match bwl.proto.wayland.decode_wl_registry_event(e.opcode, mut r, e.frame, [])? {
+            .Some(.Global { name, interface, version }) => live.push((name, interface.clone(), version))
+            .Some(.GlobalRemove(gone)) => {
+                assert live.any({ g => g.0 == gone })
+                live.retain({ g => g.0 != gone })
+            }
+            .None => ()
+        }
+    }
+    live
+}
+
+/// The registry names of the live outputs.
+priv fn live_outputs(p: TestPeer) -> Vec<u32> fails { WireError } {
+    [g.0 for g in live_globals(p)? if g.1 == "wl_output"]
+}
+
+priv fn bind_as(p: TestPeer, name: u32, interface: str, version: u32, id: u32) needs { ScmSys } fails { std.os.Errno } {
+    let new = UntypedNewId { interface: interface.clone(), version, id }
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_registry_bind(mut w, PEER_REGISTRY, name, new) }?
+}
+
+/// Connects to `path` and binds what the World there offers under the IDs of [[peer_bind_all]].
+priv fn join_world(mut c: Compositor, mut poller: std.sys.Poller, path: str, mut seen: Vec<CompositorEvent>) -> TestPeer
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    let p = peer_connect(path)?
+    peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, WL_DISPLAY_ID, PEER_REGISTRY) }?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    let ids: Vec<(str, u32)> = [
+        ("wl_compositor", PEER_COMPOSITOR), ("wl_subcompositor", PEER_SUBCOMPOSITOR), ("wl_shm", PEER_SHM), ("xdg_wm_base", PEER_WM_BASE),
+        ("wl_seat", PEER_SEAT), ("wl_data_device_manager", PEER_DATA_MANAGER), ("wl_output", PEER_OUTPUT),
+        ("zwp_text_input_manager_v3", PEER_TEXT_MANAGER), ("wp_viewporter", 15), ("zwp_linux_dmabuf_v1", PEER_DMABUF),
+    ]
+    let globals = live_globals(p)?
+    for id in ids {
+        // The first of several outputs.
+        if globals.find_index({ g => g.1 == id.0 }) is .Some(i) { bind_as(p, globals[i].0, id.0, globals[i].2, id.1)? }
+    }
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_seat_get_keyboard(mut w, PEER_SEAT, PEER_KEYBOARD)?
+            bwl.proto.wayland.encode_wl_seat_get_pointer(mut w, PEER_SEAT, PEER_POINTER)?
+            bwl.proto.wayland.encode_wl_data_device_manager_get_data_device(mut w, PEER_DATA_MANAGER, PEER_DATA_DEVICE, PEER_SEAT)?
+            bwl.proto.text_input_v3.encode_zwp_text_input_manager_v3_get_text_input(mut w, PEER_TEXT_MANAGER, PEER_TEXT_INPUT, PEER_SEAT)?
+        }
+    }?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    p
+}
+
+/// Maps window 20 of 4 by 4 pixels, showing buffer 31.
+priv fn map_window(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>) -> PeerWindow
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    let w = peer_toplevel(p, 20, "w")?
+    peer_buffer(p, c"bwl-world", 30, 4, 4, 0xff10_2030)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    peer_show(p, w.surface, w.xdg, 31)?
+    peer_turn(mut c, mut poller, mut seen)?
+    assert peer_read(mut p)?
+    w
+}
+
+@timeout(ms: 30000)
+test "worlds: each socket has its own seat, clipboard and outputs, and output changes stay inside" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Live, std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("w")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        assert c.world_ids() == [HUMAN, AGENT_A, AGENT_B]
+        let seen: Vec<CompositorEvent> = []
+        let h = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut h)
+        let a = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, short_dir_join(dir, "b"), mut seen)?
+        defer peer_close(mut b)
+        for i in 0..3 {
+            assert c.client_world(ClientId { raw: i + 1 }) == .Some([HUMAN, AGENT_A, AGENT_B][i])
+        }
+        // No two outputs share a registry name, whatever their Worlds.
+        let names = [live_outputs(h)?[0], live_outputs(a)?[0], live_outputs(b)?[0]]
+        assert names[0] != names[1] && names[1] != names[2] && names[0] != names[2]
+        map_window(mut c, mut poller, mut h, mut seen)?
+        map_window(mut c, mut poller, mut a, mut seen)?
+        map_window(mut c, mut poller, mut b, mut seen)?
+        assert_focused(h)?
+        assert_focused(a)?
+        assert_focused(b)?
+
+        // Each clipboard is its World's: set by the compositor in one, by a client in another.
+        c.set_world_clipboard(AGENT_A, TEXT, std.bytes.of_str("from a"))
+        peer_send(b) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 40)?
+                bwl.proto.wayland.encode_wl_data_source_offer(mut w, 40, "image/png")?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(40), 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut h)? && peer_read(mut a)? && peer_read(mut b)?
+        let offered = bwl.proto.wayland.WL_DATA_DEVICE_EVT_DATA_OFFER
+        assert peer_count(h, PEER_DATA_DEVICE, offered) == 0
+        assert peer_count(a, PEER_DATA_DEVICE, offered) == 1 && peer_count(b, PEER_DATA_DEVICE, offered) == 1
+        assert c.world_clipboard_mimes(HUMAN).is_empty()
+        assert c.world_clipboard_mimes(AGENT_A) == [TEXT] && c.world_clipboard_mimes(AGENT_B) == ["image/png"]
+        assert c.get_world_clipboard(HUMAN, TEXT) is .None && c.get_world_clipboard(AGENT_B, TEXT) is .None
+        assert c.get_world_clipboard(AGENT_A, TEXT) is .Some(held) && held == std.bytes.of_str("from a")
+        assert c.read_world_clipboard(mut poller, HUMAN, "image/png", 50)? is .None
+
+        // A key typed in one World is heard in that one.
+        let windows = c.windows()
+        assert windows.len() == 3
+        c.inject_key(windows[1].surface_id, 5, 30, true)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut h)? && peer_read(mut a)? && peer_read(mut b)?
+        let key = bwl.proto.wayland.WL_KEYBOARD_EVT_KEY
+        assert peer_count(h, PEER_KEYBOARD, key) == 0 && peer_count(a, PEER_KEYBOARD, key) == 1 && peer_count(b, PEER_KEYBOARD, key) == 0
+
+        // A second output, then a change of the first, then its end: only A hears of any.
+        let quiet = (h.log.len(), b.log.len())
+        let (enter, leave) = (bwl.proto.wayland.WL_SURFACE_EVT_ENTER, bwl.proto.wayland.WL_SURFACE_EVT_LEAVE)
+        c.apply_output_change(AGENT_A, .Added(screen(2, "a-2")))?
+        let wide = screen(1, "a-1")
+        wide.width = 1024
+        wide.scale_x120 = 180
+        c.apply_output_change(AGENT_A, .Updated(wide))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        let outputs = live_outputs(a)?
+        assert outputs.len() == 2 && outputs[0] == names[1] && outputs[1] != names[1] && outputs[1] != names[2] && outputs[1] != names[0]
+        assert peer_arg(a, PEER_OUTPUT, bwl.proto.wayland.WL_OUTPUT_EVT_MODE, 1)? == 1024
+        assert peer_arg(a, PEER_OUTPUT, bwl.proto.wayland.WL_OUTPUT_EVT_SCALE, 0)? == 2
+        assert peer_arg(a, 20, bwl.proto.wayland.WL_SURFACE_EVT_PREFERRED_BUFFER_SCALE, 0)? == 2
+        assert peer_count(a, 20, enter) == 1 && peer_count(a, 20, leave) == 0
+        c.apply_output_change(AGENT_A, .Removed(1))?
+        // Asked for before the client knew: a dead object, not an error.
+        bind_as(a, outputs[0], "wl_output", 4, 50)?
+        bind_as(a, outputs[1], "wl_output", 4, 51)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        assert live_outputs(a)? == [outputs[1]]
+        assert peer_arg(a, 20, leave, 0)? == PEER_OUTPUT && peer_arg(a, 20, enter, 0)? == 51
+        assert !a.log.any({ e => e.obj == 50 }) && peer_count(a, 51, bwl.proto.wayland.WL_OUTPUT_EVT_DONE) == 1
+        peer_send(a) { mut w => try bwl.proto.wayland.encode_wl_output_release(mut w, 50) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut h)? && peer_read(mut a)? && peer_read(mut b)?
+        assert (h.log.len(), b.log.len()) == quiet
+        assert c.world_outputs(AGENT_A) == [screen(2, "a-2")] && c.world_outputs(AGENT_B) == [screen(1, "b-1")]
+
+        // Refused changes change nothing.
+        let flat = screen(3, "a-3")
+        flat.height = 0
+        let refused: Vec<(WorldId, OutputChange)> = [
+            (AGENT_A, .Added(screen(2, "other"))), (AGENT_A, .Added(screen(3, "a-2"))), (AGENT_A, .Added(flat)),
+            (AGENT_A, .Added(screen(3, ""))), (AGENT_A, .Updated(screen(2, "renamed"))), (AGENT_A, .Updated(screen(9, "x"))),
+            (AGENT_A, .Removed(1)), (WorldId { raw: 77 }, .Removed(1)),
+        ]
+        for (world, change) in refused {
+            assert (try c.apply_output_change(world, change)) is .Err(.InvalidInput(_))
+        }
+
+        // Closing a World ends its clients and nothing else, and frees its ID and its path.
+        seen.clear()
+        c.remove_world(mut poller, AGENT_A)
+        c.remove_world(mut poller, AGENT_A)
+        assert c.windows().len() == 2 && c.client_world(ClientId { raw: 2 }) is .None
+        assert !std.sys.Fs.exists(short_dir_join(dir, "a"))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert seen == [
+            CompositorEvent.WindowUnmapped { surface: windows[1].surface_id, client: ClientId { raw: 2 } },
+            CompositorEvent.ClientDisconnected { client: ClientId { raw: 2 } },
+        ]
+        assert !peer_read(mut a)? && peer_read(mut h)? && peer_read(mut b)?
+        c.add_world(mut poller, world_config(AGENT_A, .Agent, "a"))?
+        let again = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut again)
+        assert c.client_world(ClientId { raw: 4 }) == .Some(AGENT_A) && live_outputs(again)?.len() == 1
+    }
+}
+
+@timeout(ms: 30000)
+test "worlds: a World that cannot be opened leaves the others alone" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wr")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = Compositor.new(CompositorConfig {})?
+        defer Compositor.close(move c, mut poller)
+        // A name needs a directory, which this compositor was not given.
+        assert (try c.add_world(mut poller, world_config(HUMAN, .Human, "h"))) is .Err(.InvalidInput(_))
+        let path = short_dir_join(dir, "h")
+        c.add_world(mut poller, WorldConfig { socket_name: path.clone(), ..world_config(HUMAN, .Human, "h") })?
+        assert (try c.add_world(mut poller, WorldConfig { socket_name: path.clone(), ..world_config(AGENT_A, .Agent, "h") })) is .Err(.Io(_))
+        let bad: Vec<WorldConfig> = [
+            world_config(HUMAN, .Human, "h2"),
+            WorldConfig { globals: GlobalScopePolicy.human(), ..world_config(AGENT_A, .Agent, "x") },
+            WorldConfig { initial_outputs: [screen(1, "p"), screen(1, "q")], ..world_config(AGENT_A, .Agent, "x") },
+            WorldConfig { socket_name: "", ..world_config(AGENT_A, .Agent, "x") },
+        ]
+        for config in bad {
+            let name = if config.socket_name.is_empty() { "" } else { short_dir_join(dir, config.socket_name) }
+            assert (try c.add_world(mut poller, WorldConfig { socket_name: name, ..config })) is .Err(.InvalidInput(_))
+        }
+        assert c.world_ids() == [HUMAN]
+        // The compositor's own World has no place here, and asking for it does nothing.
+        c.set_clipboard(TEXT, [1])
+        assert c.get_clipboard(TEXT) is .None && c.clipboard_mimes().is_empty()
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, path, mut seen)?
+        defer peer_close(mut p)
+    }
+}
+
+/// Every protocol [[GlobalClass]] names that has no handler yet, by the class a World's policy goes by.
+priv fn unhandled_protocols() -> Vec<(str, u32, GlobalClass)> {
+    [
+        ("wp_linux_drm_syncobj_manager_v1", 1, .Syncobj), ("ext_data_control_manager_v1", 1, .DataControl),
+        ("zwlr_screencopy_manager_v1", 3, .Screencopy), ("ext_image_copy_capture_manager_v1", 1, .ImageCopyCapture),
+        ("zwp_virtual_keyboard_manager_v1", 1, .VirtualKeyboard), ("zwlr_virtual_pointer_manager_v1", 2, .VirtualPointer),
+        ("zwlr_layer_shell_v1", 4, .LayerShell), ("ext_session_lock_manager_v1", 1, .SessionLock),
+        ("zwp_input_method_manager_v2", 1, .InputMethod), ("zwlr_output_manager_v1", 4, .OutputControl),
+        ("ext_foreign_toplevel_list_v1", 1, .ForeignToplevel),
+    ]
+}
+
+@timeout(ms: 30000)
+test "worlds: an agent's registry omits a person's globals, and a forged bind of one ends only the forger" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wg")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        c.extensions = unhandled_protocols()
+        let seen: Vec<CompositorEvent> = []
+        let h = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut h)
+        let a = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let (all, some) = (live_globals(h)?, live_globals(a)?)
+        let extensions = unhandled_protocols()
+        for i in 0..extensions.len() {
+            let (interface, version, class) = extensions[i]
+            let allowed = GlobalScopePolicy.agent().allows(class)
+            let .Some(at) = all.find_index({ g => g.1 == interface }) else { fail std.NotFound {} }
+            let name = all[at].0
+            assert some.any({ g => g.1 == interface }) == allowed
+            bind_as(h, name, interface, version, 60 + i.to_u32())?
+
+            let forger = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            defer peer_close(mut forger)
+            bind_as(forger, name, interface, version, 60)?
+            peer_turn(mut c, mut poller, mut seen)?
+            assert peer_read(mut forger)? == allowed
+            if !allowed {
+                assert_peer_error(forger, PEER_REGISTRY, bwl.proto.wayland.WL_DISPLAY_ERROR_INVALID_OBJECT)?
+            }
+        }
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut h)? && peer_read(mut a)?
+        assert peer_count(h, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+
+        // Having bound a person's global, the client may not become an agent's; one that did not may move
+        // both ways and sees the globals come and go.
+        assert (try c.rehome_client(ClientId { raw: 1 }, AGENT_A)) is .Err(.InvalidInput(_))
+        assert c.client_world(ClientId { raw: 1 }) == .Some(HUMAN)
+        c.rehome_client(ClientId { raw: 2 }, HUMAN)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        assert live_globals(a)?.len() == all.len()
+        c.rehome_client(ClientId { raw: 2 }, AGENT_B)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        assert live_globals(a)?.len() == some.len()
+    }
+}
+
+@timeout(ms: 30000)
+test "worlds: a moved client keeps its windows and gets the new World's seat, clipboard and outputs" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wm")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let a = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let mate = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut mate)
+        let h = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut h)
+        let w = map_window(mut c, mut poller, mut a, mut seen)?
+        let window = c.windows()[0].surface_id
+        c.set_world_clipboard(HUMAN, TEXT, [1, 2, 3])
+        // The client owns its World's selection, holds a key and a button, and is far ahead in serials.
+        peer_send(a) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_data_device_manager_create_data_source(mut w, PEER_DATA_MANAGER, 40)?
+                bwl.proto.wayland.encode_wl_data_source_offer(mut w, 40, TEXT)?
+                bwl.proto.wayland.encode_wl_data_device_set_selection(mut w, PEER_DATA_DEVICE, .Some(40), 1)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        for i in 0..50u32 { c.inject_key(window, i, 30, i % 2 == 0)? }
+        c.inject_key(window, 60, 31, true)?
+        c.inject_pointer_button(window, 61, 272, true, Fixed.from_int(1), Fixed.from_int(1))?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut mate)? && peer_read(mut h)?
+        let old_output = live_outputs(a)?[0]
+        a.log.clear()
+        mate.log.clear()
+        h.log.clear()
+
+        c.rehome_client(ClientId { raw: 1 }, HUMAN)?
+        c.rehome_client(ClientId { raw: 1 }, HUMAN)?
+        assert c.client_world(ClientId { raw: 1 }) == .Some(HUMAN) && c.grabs.is_empty()
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut mate)? && peer_read(mut h)?
+        // The new output comes before the surface leaves the old one, which goes last.
+        let registry = [e.opcode for e in a.log if e.obj == PEER_REGISTRY]
+        assert registry == [bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL, bwl.proto.wayland.WL_REGISTRY_EVT_GLOBAL_REMOVE]
+        let left = peer_index(a, 20, bwl.proto.wayland.WL_SURFACE_EVT_LEAVE)
+        assert left > peer_index(a, PEER_REGISTRY, registry[0]) && left < peer_index(a, PEER_REGISTRY, registry[1])
+        assert peer_arg(a, PEER_REGISTRY, registry[1], 0)? == old_output
+        let new_output = peer_arg(a, PEER_REGISTRY, registry[0], 0)?
+        assert new_output == first_output(c, HUMAN)
+        // Out of one focus and into the other, with no key held.
+        let (enter, leave) = (bwl.proto.wayland.WL_KEYBOARD_EVT_ENTER, bwl.proto.wayland.WL_KEYBOARD_EVT_LEAVE)
+        assert [e.opcode for e in a.log if e.obj == PEER_KEYBOARD] == [leave, enter, bwl.proto.wayland.WL_KEYBOARD_EVT_MODIFIERS]
+        assert peer_arg(a, PEER_KEYBOARD, enter, 1)? == 20 && peer_arg(a, PEER_KEYBOARD, enter, 2)? == 0
+        assert peer_count(a, PEER_POINTER, bwl.proto.wayland.WL_POINTER_EVT_LEAVE) == 1
+        assert [e.opcode for e in a.log if e.obj == PEER_TEXT_INPUT] ==
+            [bwl.proto.text_input_v3.ZWP_TEXT_INPUT_V3_EVT_LEAVE, bwl.proto.text_input_v3.ZWP_TEXT_INPUT_V3_EVT_ENTER]
+        // Its selection ended with the old World, where the other client learns of that; the new one's is offered.
+        assert peer_count(a, 40, bwl.proto.wayland.WL_DATA_SOURCE_EVT_CANCELLED) == 1
+        assert peer_count(a, PEER_DATA_DEVICE, bwl.proto.wayland.WL_DATA_DEVICE_EVT_DATA_OFFER) == 1
+        assert peer_arg(mate, PEER_DATA_DEVICE, bwl.proto.wayland.WL_DATA_DEVICE_EVT_SELECTION, 0)? == 0
+        assert c.world_clipboard_mimes(AGENT_A).is_empty() && c.world_clipboard_mimes(HUMAN) == [TEXT]
+        assert h.log.is_empty()
+
+        // Binding the output says where the surface is. A configure from the new seat can be acknowledged.
+        bind_as(a, new_output, "wl_output", 4, 50)?
+        c.resize_window(window, 300, 200)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        assert peer_arg(a, 20, bwl.proto.wayland.WL_SURFACE_EVT_ENTER, 0)? == 50
+        assert peer_arg(a, w.toplevel, bwl.proto.xdg_shell.XDG_TOPLEVEL_EVT_CONFIGURE, 0)? == 300
+        peer_show(a, w.surface, w.xdg, 31)?
+        c.inject_key(window, 70, 31, true)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_count(a, PEER_KEYBOARD, bwl.proto.wayland.WL_KEYBOARD_EVT_KEY) == 1
+        assert c.windows()[0].surface_id == window && c.windows()[0].mapped
+
+        // The old World ends without it.
+        c.remove_world(mut poller, AGENT_A)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && !peer_read(mut mate)?
+        assert (try c.rehome_client(ClientId { raw: 1 }, AGENT_A)) is .Err(.InvalidInput(_))
+        assert (try c.rehome_client(ClientId { raw: 2 }, HUMAN)) is .Err(.InvalidInput(_))
+    }
+}
+
+/// The registry name of the first output of `world`.
+priv fn first_output(c: Compositor, world: WorldId) -> u32 {
+    match c.worlds.find_index({ w => w.config.id == world }) {
+        .Some(at) => c.worlds[at].outputs[0].name
+        .None => 0
+    }
+}
+
+/// [[peer_read]], asked again because a socket closed with requests unread reports that before its last bytes.
+priv fn still_open(mut p: TestPeer) -> bool needs { ScmSys } fails { std.os.Errno, WireError } {
+    peer_read(mut p)? && peer_read(mut p)?
+}
+
+/// Goes over the quota [[quota_for]] sets for `what` by a little.
+priv fn overspend(p: TestPeer, what: QuotaExceeded) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    match what {
+        .Objects => peer_send(p) { mut w =>
+            try { for id in 100..140u32 { bwl.proto.wayland.encode_wl_compositor_create_region(mut w, PEER_COMPOSITOR, id)? } }
+        }?
+        .Surfaces => peer_send(p) { mut w =>
+            try { for id in 100..104u32 { bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, id)? } }
+        }?
+        .DmabufPlanes => {
+            // Two buffers of one plane each are within the quota; a plane that is no buffer yet is not.
+            peer_dmabuf(p, 100, 101, c"bwl-quota", 2, 1, [1, 2])?
+            peer_dmabuf(p, 102, 103, c"bwl-quota", 2, 1, [1, 2])?
+            peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, 104) }?
+            peer_plane(p, 104, 0, c"bwl-quota", [1, 2], 8)?
+        }
+        .PendingOutboundBytes => {
+            for _ in 0..8 {
+                peer_send(p) { mut w =>
+                    try { for _ in 0..1000 { bwl.proto.wayland.encode_wl_display_sync(mut w, WL_DISPLAY_ID, 100)? } }
+                }?
+            }
+        }
+    }
+}
+
+priv fn quota_for(what: QuotaExceeded) -> ClientQuota {
+    match what {
+        .Objects => ClientQuota { max_objects: 40, ..DEFAULT_CLIENT_QUOTA }
+        .Surfaces => ClientQuota { max_surfaces: 3, ..DEFAULT_CLIENT_QUOTA }
+        .DmabufPlanes => ClientQuota { max_dmabuf_planes: 2, ..DEFAULT_CLIENT_QUOTA }
+        .PendingOutboundBytes => ClientQuota { max_pending_outbound_bytes: 20_000, ..DEFAULT_CLIENT_QUOTA }
+    }
+}
+
+/// Runs a client into its quota of `what`, and says whether the compositor told it why. A
+/// client of the same World and one of another go on.
+priv fn run_into(what: QuotaExceeded) -> bool
+    needs { std.sys.Poll, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, ScmSys, SocketIo, DmabufBackend }
+    fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
+    let dir = short_dir_open("wq")?
+    defer short_dir_close(move dir)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let c = open_worlds(short_dir_join(dir, ""), quota_for(what), mut poller)?
+    defer Compositor.close(move c, mut poller)
+    let seen: Vec<CompositorEvent> = []
+    let bad = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+    defer peer_close(mut bad)
+    let mate = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+    defer peer_close(mut mate)
+    let other = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+    defer peer_close(mut other)
+    seen.clear()
+    overspend(bad, what)?
+    for _ in 0..200 {
+        peer_turn(mut c, mut poller, mut seen)?
+        if !seen.is_empty() { break }
+    }
+    assert seen == [CompositorEvent.ClientDisconnected { client: ClientId { raw: 1 } }]
+    assert !still_open(mut bad)?
+    seen.clear()
+    map_window(mut c, mut poller, mut mate, mut seen)?
+    map_window(mut c, mut poller, mut other, mut seen)?
+    assert mapped_in(seen).len() == 2 && c.windows().len() == 2
+    assert c.params.is_empty() && c.buffers.len() == 2 && c.server.client_count() == 2
+    if peer_count(bad, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0 { return false }
+    assert_peer_error(bad, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_ERROR_NO_MEMORY)?
+    true
+}
+
+@timeout(ms: 60000)
+test "worlds: a client over any of its quotas is disconnected and its siblings go on" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        for what in [QuotaExceeded.Objects, .Surfaces, .DmabufPlanes] { assert run_into(what)? }
+        // One that never reads cannot be told.
+        assert !run_into(.PendingOutboundBytes)?
+    }
+}
+
+/// Whether `name` is a buffer the client was told it may reuse.
+priv fn released(p: TestPeer, name: u32) -> bool { peer_count(p, name, bwl.proto.wayland.WL_BUFFER_EVT_RELEASE) > 0 }
+
+/// How often `window` was reported damaged.
+priv fn damage_count(seen: Vec<CompositorEvent>, window: SurfaceId) -> u64 {
+    seen.count({ e => e is .WindowDamaged { surface, .. } && surface == window })
+}
+
+/// How many commits of `surface` wait.
+priv fn held_len(c: Compositor, surface: SurfaceId) -> u64 {
+    match c.held.get_view(surface.raw) {
+        .Some(waiting) => waiting.len()
+        .None => 0
+    }
+}
+
+/// What the first pixel of `surface` shows, as red.
+priv fn red_of(c: Compositor, surface: SurfaceId) -> u8 needs { ScmSys, DmabufBackend } fails { CompositorError } {
+    c.capture_window(surface, true)?.canvas.rgba[0]
+}
+
+priv fn acquire(eventfd: i32) -> CommitBlocker { .SyncobjAcquire { point: SyncPoint { timeline_id: 1, point: 1, eventfd } } }
+
+/// Attaches `buffer` and asks for `callback`, without a commit.
+priv fn peer_prepare(p: TestPeer, surface: u32, buffer: u32, callback: u32) needs { ScmSys } fails { std.os.Errno } {
+    peer_send(p) { mut w =>
+        try {
+            bwl.proto.wayland.encode_wl_surface_attach(mut w, surface, .Some(buffer), 0, 0)?
+            bwl.proto.wayland.encode_wl_surface_damage_buffer(mut w, surface, 0, 0, 99, 99)?
+            bwl.proto.wayland.encode_wl_surface_frame(mut w, surface, callback)?
+        }
+    }?
+}
+
+@timeout(ms: 30000)
+test "worlds: a commit behind an acquire point waits with those after it, and no other surface does" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wb")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let a = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let b = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut b)
+        map_window(mut c, mut poller, mut a, mut seen)?
+        map_window(mut c, mut poller, mut b, mut seen)?
+        let (wa, wb) = (c.windows()[0].surface_id, c.windows()[1].surface_id)
+        for i in 1..4u32 {
+            peer_buffer(a, c"bwl-blocked", 30 + i * 10, 4, 4, 0xff00_0000 | i << 16)?
+            peer_buffer(b, c"bwl-blocked", 30 + i * 10, 4, 4, 0xff00_0000 | i << 16)?
+        }
+        peer_prepare(a, 20, 41, 101)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert (try c.enqueue_commit(wa, acquire(-1))) is .Err(.InvalidInput(_))
+        assert (try c.enqueue_commit(SurfaceId { raw: 999 }, acquire(70))) is .Err(.WindowNotFound(_))
+        c.enqueue_commit(wa, acquire(70))?
+
+        // Buffer 41 waits, and the ordinary commit of 51 behind it; the other client's 41 shows at once. A
+        // buffer that waits is in use even after its destruction.
+        seen.clear()
+        peer_prepare(a, 20, 51, 102)?
+        peer_send(a) { mut w =>
+            try {
+                bwl.proto.wayland.encode_wl_surface_commit(mut w, 20)?
+                bwl.proto.wayland.encode_wl_surface_attach(mut w, 20, .Some(61), 0, 0)?
+                bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 51)?
+                bwl.proto.wayland.encode_wl_buffer_destroy(mut w, 61)?
+            }
+        }?
+        peer_draw(b, 20, 41)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)? && peer_read(mut b)?
+        assert red_of(c, wa)? == 0x10 && red_of(c, wb)? == 1
+        assert damage_count(seen, wa) == 0
+        assert released(b, 31) && !released(a, 31) && !released(a, 41)
+        assert peer_fired(a, 101, 103) == 0 && held_len(c, wa) == 2
+        c.notify_sync_eventfd(71)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, wa)? == 0x10
+
+        // Both show together, in order, without the wait of a step; what was only attached stays that.
+        c.notify_sync_eventfd(70)
+        c.drain_ready_commits(mut poller, mut seen)
+        assert red_of(c, wa)? == 2 && c.held.is_empty()
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut a)?
+        assert released(a, 31) && released(a, 41)
+        assert damage_count(seen, wa) == 2
+        peer_commit(a, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, wa)? == 3
+
+        // A client that goes takes its waiting commits along.
+        peer_prepare(b, 20, 51, 101)?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.enqueue_commit(wb, acquire(72))?
+        peer_close(mut b)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.held.is_empty() && c.commits.pending.is_empty() && c.windows().len() == 1
+        c.notify_sync_eventfd(72)
+        c.drain_ready_commits(mut poller, mut seen)
+        assert peer_read(mut a)?
+    }
+}
+
+@timeout(ms: 30000)
+test "worlds: a waiting commit keeps the state around it apart, and mistakes in it surface when it shows" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("ws")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = c.windows()[0].surface_id
+        // A synchronized child: its first commit waits for a point, the parent's comes meanwhile. The child
+        // shows as soon as it can, without another commit of the parent.
+        peer_buffer(p, c"bwl-held", 40, 2, 2, 0xff77_0000)?
+        peer_subsurface(p, 70, 20, 0, 0)?
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_attach(mut w, 70, .Some(41), 0, 0) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        let child = c.surfaces.surfaces[1].id
+        c.enqueue_commit(child, acquire(80))?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 0x10
+        c.notify_sync_eventfd(80)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 0x77
+        // Still synchronized: the next one waits for the parent, as ever.
+        peer_draw(p, 70, 31)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert red_of(c, window)? == 0x77
+
+        // A second child made while the parent's commit waits is not lost by it, nor is its place.
+        peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_surface_damage(mut w, 20, 0, 0, 1, 1) }?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.enqueue_commit(window, acquire(81))?
+        peer_buffer(p, c"bwl-held", 50, 2, 2, 0xff55_0000)?
+        peer_subsurface(p, 75, 20, 3, 1)?
+        peer_draw(p, 75, 51)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].subsurface_count == 1
+        c.notify_sync_eventfd(81)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert c.windows()[0].subsurface_count == 2
+        let layers = c.surfaces.collect_window_layers(window)
+        assert layers[2].x == 3 && layers[2].y == 1
+
+        // The source fits buffer 31 but not the smaller one that waits, so it is wrong once that shows.
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.viewporter.encode_wp_viewporter_get_viewport(mut w, 15, 90, 20)?
+                bwl.proto.wayland.encode_wl_surface_attach(mut w, 20, .Some(41), 0, 0)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        c.enqueue_commit(window, acquire(82))?
+        peer_source(p, 90, 0, 0, 1024, 1024)?
+        peer_commit(p, 20)?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        c.notify_sync_eventfd(82)
+        peer_turn(mut c, mut poller, mut seen)?
+        assert !peer_read(mut p)?
+        assert_peer_error(p, 90, bwl.proto.viewporter.WP_VIEWPORT_ERROR_OUT_OF_BUFFER)?
+        assert c.held.is_empty() && c.recs.is_empty() && c.buffers.is_empty()
+    }
+}
+
+/// Runs turns at `now_ms` and says how many of the callbacks from `first` to `end` have fired.
+priv fn fired_at(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, now_ms: u32, first: u32, end: u32) -> u64
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    peer_turn_at(mut c, mut poller, now_ms)?
+    assert peer_read(mut p)?
+    peer_fired(p, first, end)
+}
+
+@timeout(ms: 30000)
+test "worlds: visible windows follow the vertical blank, hidden ones their World's timer" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Disabled
+    } {
+        let dir = short_dir_open("wp")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let h = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut h)
+        let a = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut a)
+        let w = map_window(mut c, mut poller, mut h, mut seen)?
+        map_window(mut c, mut poller, mut a, mut seen)?
+        let (wh, wa) = (c.windows()[0].surface_id, c.windows()[1].surface_id)
+        // The agent's runs at its 16 ms without anyone looking, the person's waits for the screen.
+        for p in [100u32, 101] {
+            peer_request_frame(h, 20, p)?
+            peer_request_frame(a, 20, p)?
+        }
+        assert fired_at(mut c, mut poller, mut a, 10_000, 100, 102)? == 1 && fired_at(mut c, mut poller, mut h, 10_000, 100, 102)? == 0
+        peer_request_frame(a, 20, 102)?
+        assert fired_at(mut c, mut poller, mut a, 10_015, 100, 103)? == 1 && fired_at(mut c, mut poller, mut a, 10_016, 100, 103)? == 3
+        c.notify_vblank(AGENT_A, 10_020)
+        assert fired_at(mut c, mut poller, mut h, 10_020, 100, 102)? == 0
+        c.notify_vblank(HUMAN, 10_020)
+        assert fired_at(mut c, mut poller, mut h, 10_020, 100, 102)? == 2
+
+        // Hidden, it is told that it is suspended and runs once a second; shown, it is told again.
+        let suspended = bwl.proto.xdg_shell.XDG_TOPLEVEL_STATE_SUSPENDED
+        peer_request_frame(h, 20, 110)?
+        assert fired_at(mut c, mut poller, mut h, 10_030, 110, 111)? == 0 && !peer_states(h, w.toplevel)?.contains(suspended)
+        c.set_window_visible(wh, false)?
+        assert fired_at(mut c, mut poller, mut h, 11_019, 110, 111)? == 0 && peer_states(h, w.toplevel)?.contains(suspended)
+        assert fired_at(mut c, mut poller, mut h, 11_020, 110, 111)? == 1
+        c.set_window_visible(wh, true)?
+        peer_request_frame(h, 20, 112)?
+        assert fired_at(mut c, mut poller, mut h, 19_000, 112, 113)? == 0 && !peer_states(h, w.toplevel)?.contains(suspended)
+
+        // A visible agent's window follows the screen too, and one moved to an agent's World its timer.
+        c.set_window_visible(wa, true)?
+        peer_request_frame(a, 20, 113)?
+        assert fired_at(mut c, mut poller, mut a, 19_100, 113, 114)? == 0
+        c.rehome_client(ClientId { raw: 1 }, AGENT_B)?
+        assert fired_at(mut c, mut poller, mut h, 19_200, 112, 113)? == 1
+    }
+}
+
+@timeout(ms: 30000)
+test "worlds: a shown buffer has an opaque handle, and a dmabuf of unknown layout never gets that far" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("wd")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), DEFAULT_CLIENT_QUOTA, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let seen: Vec<CompositorEvent> = []
+        let p = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+        defer peer_close(mut p)
+        map_window(mut c, mut poller, mut p, mut seen)?
+        let window = c.windows()[0].surface_id
+        assert c.surface_buffer(window) is .Some(.Shm { width: 4, height: 4, .. })
+        assert c.surface_buffer(SurfaceId { raw: 999 }) is .None
+        peer_dmabuf(p, 40, 41, c"bwl-handle", 2, 1, [1, 2])?
+        peer_draw(p, 20, 41)?
+        peer_turn(mut c, mut poller, mut seen)?
+        let .Some(.Gpu { width, height, fourcc, modifier, sync_mode, .. }) = c.surface_buffer(window) else { fail std.NotFound {} }
+        assert width == 2 && height == 1 && fourcc == DRM_FORMAT_XRGB8888 && modifier == DRM_FORMAT_MOD_LINEAR && sync_mode == .ImplicitLegacy
+
+        let memfd = memfd_from_bytes(c"bwl-unknown", shm_words([1, 2]), false)?
+        defer std.os.close_quiet(move memfd)
+        let raw = memfd.borrow().raw_fd()
+        let (hi, lo) = ((DRM_FORMAT_MOD_INVALID >> 32).to_u32(), (DRM_FORMAT_MOD_INVALID & 0xffff_ffff).to_u32())
+        peer_send(p) { mut w =>
+            try {
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, 50)?
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_add(mut w, 50, raw, 0, 0, 8, hi, lo)?
+                bwl.proto.linux_dmabuf_v1.encode_zwp_linux_buffer_params_v1_create(mut w, 50, 2, 1, DRM_FORMAT_XRGB8888, 0)?
+            }
+        }?
+        peer_turn(mut c, mut poller, mut seen)?
+        assert peer_read(mut p)?
+        assert peer_count(p, 50, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_BUFFER_PARAMS_V1_EVT_FAILED) == 1
+    }
+}
+
+/// The requests the fuzzer shapes, one a line: the kind of the object, the opcode and a word for each argument.
+///
+/// A kind is an interface or a stage of an object's life the protocol treats apart, such as a surface without a
+/// role (`bare`) or one that may not have a buffer yet (`unready`); `a>b` makes an `a` a `b`. The opcode has `!`
+/// when it ends the object, and `?` when it is likely, or sure, to be a violation, which makes it rare.
+///
+/// `i` and `u` are any number, `z` is 0, `d` small and positive, `e` large and positive, `q` a stride, `f` a small
+/// fixed number, `m` the size of the file, `x` a pixel format, `s` a string, `h` a descriptor, `k` the serial of the
+/// last configure, `n:K` a new object of kind K, `o:K` an object of K, `O:K` one or none, and `r:K` a `bare`
+/// surface that becomes a K.
+priv const SHAPES: str = """
+wl_display 0 n:wl_callback
+wl_display 1 n:wl_registry
+wl_registry 0? u s u n:wl_callback
+wl_compositor 0 n:bare
+wl_compositor 0 n:bare
+wl_compositor 1 n:wl_region
+wl_shm 0 n:wl_shm_pool h m
+wl_shm 0? n:wl_shm_pool h i
+wl_shm_pool 0 n:wl_buffer z d d q z
+wl_shm_pool 0? n:wl_buffer i i i i u
+wl_shm_pool 1! -
+wl_shm_pool 2? i
+wl_buffer 0! -
+bare>wl_surface 1 o:wl_buffer z z
+bare 6 -
+bare 0! -
+wl_surface 0?! -
+wl_surface 1 O:wl_buffer z z
+wl_surface 1 o:wl_buffer z z
+wl_surface 2 i i i i
+wl_surface 3 n:wl_callback
+wl_surface 4 O:wl_region
+wl_surface 5 O:wl_region
+wl_surface 6 -
+wl_surface 6 -
+wl_surface 6 -
+wl_surface 6 -
+wl_surface 7 z
+wl_surface 8 d
+wl_surface 8? i
+wl_surface 9 i i i i
+wl_surface 10 i i
+unready 6? -
+unready 1? o:wl_buffer z z
+wl_region 0! -
+wl_region 1 i i i i
+wl_region 2 i i i i
+wl_subcompositor 1 n:wl_subsurface r:wl_surface o:wl_surface
+wl_subcompositor 1? n:wl_subsurface o:wl_surface o:wl_surface
+wl_subsurface 0! -
+wl_subsurface 1 i i
+wl_subsurface 2? o:wl_surface
+wl_subsurface 3? o:wl_surface
+wl_subsurface 4 -
+wl_subsurface 5 -
+wl_seat 0 n:wl_pointer
+wl_seat 1 n:wl_keyboard
+wl_seat 2 n:wl_touch
+wl_pointer 0 u r:wl_surface i i
+wl_pointer 0? u O:wl_surface i i
+wl_pointer 1! -
+wl_keyboard 0! -
+wl_touch 0! -
+wl_output 0! -
+wl_data_device_manager 0 n:wl_data_source
+wl_data_device_manager 1 n:wl_data_device o:wl_seat
+wl_data_source 0 s
+wl_data_source 1! -
+wl_data_source 2 u
+wl_data_device 0 O:wl_data_source o:wl_surface O:wl_surface u
+wl_data_device 1 O:wl_data_source u
+wl_data_device 2! -
+wl_data_offer 1 s h
+xdg_wm_base 1 n:pos0
+xdg_wm_base 2 n:xdg0 r:unready
+xdg_wm_base 2? n:xdg0 o:wl_surface
+xdg_wm_base 3 u
+pos0>pos1 1 d d
+pos0 1? i i
+pos1>xdg_positioner 2 i i d d
+xdg_positioner 0! -
+xdg_positioner 3 u
+xdg_positioner 4 u
+xdg_positioner 5 u
+xdg_positioner 6 i i
+xdg_positioner 7 -
+xdg_positioner 8 i i
+xdg0>xdg_surface 1 n:xdg_toplevel
+xdg0>xdg_surface 2 n:xdg_popup o:xdg_surface o:xdg_positioner
+xdg_surface 0?! -
+xdg_surface 1? n:xdg_toplevel
+xdg_surface 3 i i d d
+xdg_surface 4 k
+xdg_surface 4 k
+xdg_surface 4? u
+xdg_toplevel 0?! -
+xdg_toplevel 1? O:xdg_toplevel
+xdg_toplevel 2 s
+xdg_toplevel 3 s
+xdg_toplevel 4 o:wl_seat u i i
+xdg_toplevel 5 o:wl_seat u
+xdg_toplevel 6 o:wl_seat u u
+xdg_toplevel 7 m m
+xdg_toplevel 8 d d
+xdg_toplevel 8? i i
+xdg_toplevel 9 -
+xdg_toplevel 11 O:wl_output
+xdg_toplevel 13 -
+xdg_popup 0?! -
+xdg_popup 1 o:wl_seat u
+xdg_popup 2 o:xdg_positioner u
+wp_viewporter 1? n:wp_viewport o:wl_surface
+wp_viewport 0! -
+wp_viewport 1? i i i i
+wp_viewport 1? z z f f
+wp_viewport 2? i i
+wp_viewport 2 d d
+wp_viewport 2 e e
+zwp_text_input_manager_v3 1 n:zwp_text_input_v3 o:wl_seat
+zwp_text_input_v3 0! -
+zwp_text_input_v3 1 -
+zwp_text_input_v3 2 -
+zwp_text_input_v3 3 s i i
+zwp_text_input_v3 7 -
+zwp_linux_dmabuf_v1 1 n:params0
+zwp_linux_dmabuf_v1 2 n:zwp_linux_dmabuf_feedback_v1
+zwp_linux_dmabuf_v1 3 n:zwp_linux_dmabuf_feedback_v1 o:wl_surface
+params0>params1 1 h z z q z z
+params0>params1 1? h u i u i i
+params0>params2 2? d d x z
+params1>params2 2 d d x z
+params1>params2 3 n:wl_buffer d d x z
+params1>params2 3? n:wl_buffer i i u u
+params0 0! -
+params2 0! -
+"""
+
+/// Bytes of the file the fuzzer passes wherever a descriptor goes.
+priv const FUZZ_FILE_BYTES: u64 = 4096
+
+priv const EDGE_WORDS: [u32; 24] = [
+    0, 1, 2, 3, 4, 7, 8, 16, 64, 255, 256, 1000, 4096, 65535, 65536, 0x7fff_ff00, 0x7fff_ffff, 0x8000_0000, 0x8000_0001,
+    0xff00_0000, 0xfeff_ffff, 0xffff_ff00, 0xffff_fffe, 0xffff_ffff,
+]
+
+priv struct Shape {
+    kind: str
+    /// What its target becomes, or the same.
+    then: str
+    opcode: u16
+    ends: bool
+    rare: bool
+    args: Vec<str>
+}
+
+priv fn parse_shapes() -> Vec<Shape> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Shape> = []
+    for line in SHAPES.trim().lines() {
+        let parts = line.split(" ")
+        let kinds = parts[0].split(">")
+        let opcode = std.num.parse_u64(parts[1].replace("!", "").replace("?", ""))?.to_u16()
+        let args = if parts[2] == "-" { [] } else { parts.slice(2, parts.len()) }
+        out.push(Shape {
+            kind: kinds[0].clone(), then: kinds[kinds.len() - 1].clone(), opcode,
+            ends: parts[1].contains("!"), rare: parts[1].contains("?"), args: move args,
+        })
+    }
+    out
+}
+
+/// A client that sends anything.
+priv struct Fuzzer {
+    peer: TestPeer
+    rng: std.rand.Rng
+    /// Its objects and their kinds.
+    objects: Vec<(u32, str)>
+    /// Configures it acknowledged.
+    acked: Vec<u32>
+    next_id: u32
+    file: i32
+}
+
+/// An object of `kind`, or `.None` without one; rarely, any number.
+priv fn Fuzzer.pick(mut f: Fuzzer, kind: str) -> Option<u32> {
+    if f.rng.below(1000) == 0 { return .Some(f.edge()) }
+    let known = [o.0 for o in f.objects if o.1 == kind]
+    if known.is_empty() { .None } else { .Some(known[f.rng.below(known.len())]) }
+}
+
+priv fn Fuzzer.edge(mut f: Fuzzer) -> u32 {
+    if f.rng.below(4) == 0 { (f.rng.next() & 0xffff_ffff).to_u32() } else { EDGE_WORDS[f.rng.below(24)] }
+}
+
+priv fn Fuzzer.become(mut f: Fuzzer, id: u32, kind: str) {
+    if f.objects.find_index({ o => o.0 == id }) is .Some(i) { f.objects[i] = (id, kind.clone()) }
+}
+
+/// The newest configure of the `xdg_surface` `id`, once.
+priv fn Fuzzer.configure_of(mut f: Fuzzer, id: u32) -> Option<u32> {
+    let newest: Option<u32> = try peer_arg(f.peer, id, bwl.proto.xdg_shell.XDG_SURFACE_EVT_CONFIGURE, 0)
+    let .Some(serial) = newest else { return .None }
+    if f.acked.contains(serial) { return .None }
+    f.acked.push(serial)
+    .Some(serial)
+}
+
+/// Writes one request of `shape`, if the client has the objects it takes. Most are what a careful client sends.
+priv fn Fuzzer.shape(mut f: Fuzzer, shape: Shape, mut out: WireWriter) {
+    if shape.rare && f.rng.below(60) != 0 { return }
+    let .Some(target) = f.pick(shape.kind) else { return }
+    let made: Vec<(u32, str)> = []
+    let changed: Vec<(u32, str)> = [(target, shape.then.clone())]
+    let w = WireWriter.new()
+    w.begin_msg(target, shape.opcode)
+    for arg in shape.args {
+        let kind = if arg.len() > 2 { arg[2..] } else { "" }
+        let word: Option<u32> = if f.rng.below(1000) == 0 {
+            .Some(f.edge())
+        } else {
+            match arg[..1] {
+                "h" => {
+                    w.put_fd(f.file)
+                    continue
+                }
+                "s" => {
+                    let text = ["", "a", "text/plain", "żółć", "a longer text than fits in one small string"][f.rng.below(5)]
+                    assert (try w.put_str(text)).is_ok()
+                    continue
+                }
+                "n" => {
+                    f.next_id += 1
+                    made.push((f.next_id, kind.clone()))
+                    .Some(f.next_id)
+                }
+                "o" => f.pick(kind)
+                "O" => if f.rng.below(5) == 0 { .Some(0) } else { f.pick(kind) }
+                "r" => {
+                    let bare = f.pick("bare")
+                    if bare is .Some(id) { changed.push((id, kind.clone())) }
+                    bare
+                }
+                "k" => f.configure_of(target)
+                "i" | "u" => .Some(f.edge())
+                "d" => .Some(f.rng.below(8).to_u32() + 1)
+                "e" => .Some(std.i32.MAX.to_u32() - f.rng.below(9).to_u32())
+                "q" => .Some(32)
+                "f" => .Some((f.rng.below(8).to_u32() + 1) * 256)
+                "m" => .Some(FUZZ_FILE_BYTES.to_u32())
+                "x" => .Some(DRM_FORMAT_ARGB8888)
+                _ => .Some(0)
+            }
+        }
+        let .Some(known) = word else { return }
+        w.put_u32(known)
+    }
+    assert (try w.finish_msg()).is_ok()
+    out.bytes.push_bytes(w.bytes)
+    out.fds.append_copy(w.fds)
+    if shape.ends { f.objects.retain({ o => o.0 != target }) }
+    for (id, kind) in changed { f.become(id, kind) }
+    f.objects.append_move(move made)
+}
+
+/// Opens one more window, or a popup of one, the proper way.
+priv fn Fuzzer.map(mut f: Fuzzer, mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
+    let id = f.next_id + 1
+    f.next_id += 5
+    let (above, rules) = (f.pick("xdg_surface"), f.pick("xdg_positioner"))
+    let popup = above.is_some() && rules.is_some() && f.rng.below(2) == 0
+    let w = WireWriter.new()
+    let built = try {
+        bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, id)?
+        bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut w, PEER_WM_BASE, id + 1, id)?
+        if popup {
+            bwl.proto.xdg_shell.encode_xdg_surface_get_popup(mut w, id + 1, id + 2, above, rules ?? 0)?
+        } else {
+            bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut w, id + 1, id + 2)?
+        }
+        bwl.proto.wayland.encode_wl_surface_commit(mut w, id)?
+        bwl.proto.wayland.encode_wl_shm_create_pool(mut w, PEER_SHM, id + 3, f.file, 256)?
+        bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut w, id + 3, id + 4, 0, 8, 8, 32, 0)?
+    }
+    assert built.is_ok()
+    f.send(mut w, false)
+    let _: Option<()> = try peer_turn(mut c, mut poller, mut seen)
+    let _: Option<bool> = try peer_read(mut f.peer)
+    let .Some(serial) = f.configure_of(id + 1) else { return }
+    let shown = try {
+        bwl.proto.xdg_shell.encode_xdg_surface_ack_configure(mut w, id + 1, serial)?
+        bwl.proto.wayland.encode_wl_surface_attach(mut w, id, .Some(id + 4), 0, 0)?
+        bwl.proto.wayland.encode_wl_surface_commit(mut w, id)?
+    }
+    assert shown.is_ok()
+    f.send(mut w, false)
+    f.objects.append_move([(id, "wl_surface"), (id + 1, "xdg_surface"), (id + 2, if popup { "xdg_popup" } else { "xdg_toplevel" }), (id + 3, "wl_shm_pool"), (id + 4, "wl_buffer")])
+}
+
+/// Sends `w`, damaged in one of the ways a stream can be if `broken`. A closed socket is no failure.
+priv fn Fuzzer.send(mut f: Fuzzer, mut w: WireWriter, broken: bool) needs { ScmSys } {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(w.bytes)
+    if broken && !bytes.is_empty() {
+        match f.rng.below(4) {
+            0 => bytes.truncate(f.rng.below(bytes.len()) + 1)
+            1 => { for _ in 0..f.rng.below(8) + 1 { bytes[f.rng.below(bytes.len())] = (f.rng.next() & 255).to_u8() } }
+            2 => { for _ in 0..f.rng.below(80) { bytes.push((f.rng.next() & 255).to_u8()) } }
+            // A size that is not the message's: too short for a header, unaligned, or more than ever comes.
+            _ => bytes[6 % bytes.len()] = [0u8, 4, 7, 9, 12, 255][f.rng.below(6)]
+        }
+    }
+    let _ = (try scm_send_raw(f.peer.sock, bytes, w.fds)).ok()
+    w.clear()
+}
+
+/// Does what an owner of the compositor may do between steps, to whatever windows there are.
+priv fn meddle(mut c: Compositor, mut poller: std.sys.Poller, mut rng: std.rand.Rng, mut seen: Vec<CompositorEvent>)
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
+    let worlds = [AGENT_A, AGENT_B]
+    let world = worlds[rng.below(2)]
+    let at = Fixed.from_int(rng.below(10).to_i32() - 1)
+    match rng.below(9) {
+        0 => { let _ = try c.apply_output_change(world, .Added(screen(2, "second"))) }
+        1 => { let _ = try c.apply_output_change(world, .Removed(rng.below(3).to_u32())) }
+        2 => { let _ = try c.apply_output_change(world, .Added(screen(1, "first"))) }
+        3 => { let _ = try c.rehome_client(ClientId { raw: c.server.next_client_id - 1 }, world) }
+        4 => c.set_world_clipboard(world, TEXT, [1, 2, 3])
+        5 => {
+            c.notify_sync_eventfd(90)
+            c.drain_ready_commits(mut poller, mut seen)
+        }
+        6 => c.notify_vblank(world, PEER_NOW_MS)
+        _ => {
+            for rec in c.recs.values() {
+                if rng.below(4) == 0 { let _ = try c.enqueue_commit(rec.surface, acquire(90)) }
+            }
+        }
+    }
+    for window in c.windows() {
+        let id = window.surface_id
+        let _ = try c.inject_pointer_button(id, 1, 272, rng.below(2) == 0, at, at)
+        let _ = try c.inject_key(id, 1, 30, rng.below(2) == 0)
+        let _ = try c.inject_text(id, "x")
+        let _ = try c.set_window_visible(id, rng.below(2) == 0)
+        let small = try c.window_bounds(id, true)
+        if small is .Ok(b) && b.width.to_u64() * b.height.to_u64() < 10_000 { let _ = try c.capture_window(id, true) }
+        if rng.below(20) == 0 { let _ = try c.close_window(id) }
+    }
+}
+
+@timeout(ms: 120000)
+test "worlds fuzz: whatever a client sends ends at most that client, with a reason, and leaves nothing behind" (seed: u64) {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.os.Libc, bwl.ScmSys, SocketIo.Live, DmabufBackend.Linear(.None)
+    } {
+        let dir = short_dir_open("wf")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = open_worlds(short_dir_join(dir, ""), ClientQuota { max_objects: 400, max_surfaces: 40, max_dmabuf_planes: 40 }, mut poller)?
+        defer Compositor.close(move c, mut poller)
+        let shapes = parse_shapes()?
+        let seen: Vec<CompositorEvent> = []
+        let witness = join_world(mut c, mut poller, short_dir_join(dir, "human"), mut seen)?
+        defer peer_close(mut witness)
+        map_window(mut c, mut poller, mut witness, mut seen)?
+        let memfd = memfd_from_bytes(c"bwl-fuzz", Vec.filled<u8>(FUZZ_FILE_BYTES, 77), false)?
+        defer std.os.close_quiet(move memfd)
+        let rng = std.rand.seeded(seed)
+        let (explained, mapped, sent): (u64, u64, u64) = (0, 0, 0)
+        for round in 0..100u64 {
+            seen.clear()
+            let start = join_world(mut c, mut poller, short_dir_join(dir, "a"), mut seen)?
+            map_window(mut c, mut poller, mut start, mut seen)?
+            let serial = peer_arg(start, 21, bwl.proto.xdg_shell.XDG_SURFACE_EVT_CONFIGURE, 0)?
+            let f = Fuzzer {
+                peer: move start,
+                rng: std.rand.seeded(seed * 1000 + round),
+                objects: [
+                    (WL_DISPLAY_ID, "wl_display"), (PEER_COMPOSITOR, "wl_compositor"), (PEER_SUBCOMPOSITOR, "wl_subcompositor"),
+                    (PEER_SHM, "wl_shm"), (PEER_WM_BASE, "xdg_wm_base"), (PEER_SEAT, "wl_seat"), (PEER_DATA_MANAGER, "wl_data_device_manager"),
+                    (PEER_OUTPUT, "wl_output"), (PEER_TEXT_MANAGER, "zwp_text_input_manager_v3"), (PEER_KEYBOARD, "wl_keyboard"),
+                    (PEER_POINTER, "wl_pointer"), (PEER_DATA_DEVICE, "wl_data_device"), (PEER_TEXT_INPUT, "zwp_text_input_v3"),
+                    (15, "wp_viewporter"), (PEER_DMABUF, "zwp_linux_dmabuf_v1"), (20, "wl_surface"), (21, "xdg_surface"),
+                    (22, "xdg_toplevel"), (31, "wl_buffer"),
+                ],
+                acked: [serial],
+                next_id: 200,
+                file: memfd.borrow().raw_fd(),
+            }
+            // Every fourth client also breaks the framing.
+            let breaks = round % 4 == 3
+            let (open, behind) = (true, false)
+            let w = WireWriter.new()
+            for _ in 0..60 {
+                if f.rng.below(12) == 0 { f.map(mut c, mut poller, mut seen) }
+                for _ in 0..f.rng.below(30) + 1 { f.shape(shapes[f.rng.below(shapes.len())], mut w) }
+                let broken = breaks && f.rng.below(8) == 0
+                f.send(mut w, broken)
+                peer_turn(mut c, mut poller, mut seen)?
+                meddle(mut c, mut poller, mut rng, mut seen)
+                if c.server.client_view(ClientId { raw: c.server.next_client_id - 1 }) is .Some(conn) { behind = conn.buf.has_pending_tx() }
+                open = still_open(mut f.peer)?
+                for e in f.peer.log {
+                    // What the compositor creates may be named like the rest.
+                    if e.obj == PEER_DATA_DEVICE && e.opcode == bwl.proto.wayland.WL_DATA_DEVICE_EVT_DATA_OFFER {
+                        let r = WireReader.begin(e.frame, 0, 0)?
+                        f.objects.push((r.read_u32(e.frame)?, "wl_data_offer"))
+                    }
+                }
+                if !open { break }
+            }
+            mapped += mapped_in(seen).len()
+            if !open {
+                // The compositor says why it hangs up, unless the socket was full.
+                let told = peer_count(f.peer, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR)
+                assert told == 1 || (told == 0 && behind)
+                explained += told
+            }
+            sent += f.next_id.to_u64() - 200
+            peer_close(mut f.peer)
+            peer_turn(mut c, mut poller, mut seen)?
+            // The witness may have a commit waiting too.
+            c.notify_sync_eventfd(90)
+            c.drain_ready_commits(mut poller, mut seen)
+            assert c.server.client_count() == 1 && c.homes.len() == 1 && c.recs.len() == 1 && c.surfaces.len() == 1 && c.slots.len() == 1
+            assert c.buffers.len() == 1 && c.pools.len() == 1 && c.zombies.is_empty() && c.params.is_empty() && c.held.is_empty()
+            assert c.positioners.is_empty() && c.regions.is_empty() && c.sources.is_empty() && c.transfers.is_empty()
+            // The witness may be holding a button of its own.
+            assert c.grabs.values_view().all({ g => g.client_id == 1 }) && c.privileged.is_empty()
+            assert c.outputs.len() == 1 && c.registries.len() == 1 && c.commits.pending.is_empty()
+        }
+        // Deep enough to matter: windows beyond the first of each client, and objects beyond those.
+        assert explained > 50 && mapped > 120 && sent > 2000
+        assert peer_read(mut witness)? && peer_count(witness, WL_DISPLAY_ID, bwl.proto.wayland.WL_DISPLAY_EVT_ERROR) == 0
+        assert c.window_snapshot(c.windows()[0].surface_id) is .Some(left) && left.mapped
+    }
+}

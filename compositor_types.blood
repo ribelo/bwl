@@ -4,7 +4,8 @@
 /// per-window capture/input) and future `bleed` (`FocusPolicy.SingleActive`, desktop output loop).
 namespace bwl
 
-/// Configuration for a `bwl.Compositor` instance.
+/// Configuration for a `bwl.Compositor` instance. The focus, output, seat and frame settings describe the one
+/// World [[Compositor.bind]] opens; those added later bring a [[WorldConfig]]. The others hold for all.
 pub struct CompositorConfig {
     pub focus_policy: FocusPolicy = FocusPolicy.PerClientSpoofed
     pub default_window_w: i32 = 1280
@@ -28,6 +29,10 @@ pub struct CompositorConfig {
     /// Include `TILED_LEFT|TILED_RIGHT|TILED_TOP|TILED_BOTTOM` states on `xdg_toplevel.configure`
     /// (for v2+ clients) so toolkits like GTK4 drop outer CSD drop-shadow margins.
     pub tiled_states: bool = true
+    /// What each client may use before it is disconnected. Holds for the clients of every World.
+    pub client_quota: ClientQuota = DEFAULT_CLIENT_QUOTA
+    /// Where [[Compositor.add_world]] puts a socket whose name has no slash, such as `XDG_RUNTIME_DIR`.
+    pub socket_dir: str = ""
 }
 
 /// Snapshot of a mapped or tracked toplevel window managed by `Compositor`.

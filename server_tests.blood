@@ -838,3 +838,78 @@ priv fn peer_is_gone(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sy
         e => if e.kind is .WouldBlock { false } else { fail e },
     }
 }
+
+@timeout(ms: 20000)
+test "server live: each client is of the World whose socket it came through, and leaves with it" {
+    provide { std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, bwl.ScmSys, SocketIo.Live } {
+        let dir = short_dir_open("sw")?
+        defer short_dir_close(move dir)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind(short_dir_join(dir, "zero"), mut poller)?
+        defer s.close(mut poller)
+        let (one, two) = (WorldId { raw: 1 }, WorldId { raw: 2 })
+        s.add_socket(mut poller, one, short_dir_join(dir, "one"))?
+        s.add_socket(mut poller, two, short_dir_join(dir, "two"))?
+        s.add_socket(mut poller, two, short_dir_join(dir, "two-more"))?
+        assert (try s.add_socket(mut poller, two, short_dir_join(dir, "one"))).is_err()
+        let out: Vec<ServerEvent> = []
+        let peers: Vec<i32> = []
+        defer close_all(peers)
+        for (name, world) in [("two-more", two), ("zero", DEFAULT_WORLD), ("one", one), ("two", two)] {
+            peers.push(std.os.into_raw(move std.sys.Unix.connect(short_dir_join(dir, name))?))
+            step_live(mut s, mut poller, mut out)?
+            let id = ClientId { raw: peers.len() }
+            assert out == [ServerEvent.ClientConnected { client: id }]
+            assert s.client_view(id) is .Some(conn) && conn.world_id == world
+        }
+        // A socket goes without its clients.
+        assert s.remove_socket(mut poller, short_dir_join(dir, "two-more")) && !s.remove_socket(mut poller, "nowhere")
+        assert s.socket_paths(two) == [short_dir_join(dir, "two")] && s.client_count() == 4
+        let reached = match (try std.sys.Unix.connect(short_dir_join(dir, "two-more"))) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                true
+            }
+            .Err(_) => false
+        }
+        assert !reached
+        // A World goes with those in it now, which are returned instead of reported.
+        assert s.move_client(ClientId { raw: 4 }, one) && !s.move_client(ClientId { raw: 9 }, one)
+        assert s.remove_world(mut poller, two) == [ClientId { raw: 1 }]
+        s.step(mut poller, .Some(0), mut out)?
+        assert out.is_empty() && s.client_count() == 3
+        let left = s.remove_world(mut poller, one)
+        assert left.len() == 2 && left.contains(ClientId { raw: 3 }) && left.contains(ClientId { raw: 4 })
+        assert s.client_count() == 1 && s.client_view(ClientId { raw: 2 }) is .Some(_)
+    }
+}
+
+test "server: a client's own quota bounds what waits for it, in bytes and in objects" {
+    let io = mock_new()
+    defer std.sync.Shared.release_mutex(move io)
+    provide { std.sys.Poll.Test, std.sys.Random.Fixed, MockSocketIo(io) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let s = Server.bind("/run/mock", mut poller)?
+        defer s.close(mut poller)
+        s.quota = ClientQuota { max_objects: 3, max_surfaces: 1, max_pending_outbound_bytes: 24, max_dmabuf_planes: 1 }
+        let out: Vec<ServerEvent> = []
+        let (a, b) = (ClientId { raw: 1 }, ClientId { raw: 2 })
+        dial(io, mut poller, [10, 11])?
+        s.step(mut poller, .None, mut out)?
+        // Three messages of 8 bytes are the limit, and wl_display counts as an object.
+        let w = WireWriter.new()
+        for i in 0..4u64 {
+            w.begin_msg(3, 0)
+            w.finish_msg()?
+            assert s.queue_writer(a, mut w) == (i < 3)
+        }
+        for _ in 0..2 { s.alloc_object(b, entry("wl_data_offer"))? }
+        s.step(mut poller, .Some(0), mut out)?
+        assert out == [ServerEvent.ClientDisconnected(a)]
+        s.alloc_object(b, entry("wl_data_offer"))?
+        s.step(mut poller, .Some(0), mut out)?
+        assert out == [ServerEvent.ClientDisconnected(b)]
+    }
+}

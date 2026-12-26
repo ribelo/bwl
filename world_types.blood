@@ -1,0 +1,271 @@
+/// Per-socket Wayland policy and the commit/buffer boundary shared by headless and GPU compositors.
+namespace bwl
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct WorldId {
+    pub raw: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WorldKind {
+    Human
+    Agent
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FramePacingPolicy {
+    VblankDriven
+    /// Throttle hidden human windows and, when supported, report xdg_toplevel.suspended.
+    HiddenHuman { interval_ms: u32 = 1000, send_suspended: bool = true }
+    /// Keep a hidden agent rendering even without a physical output.
+    TimerPaced { interval_ms: u32 = 16 }
+}
+
+/// Geometry advertised inside the World, independent of where a synthetic output is projected.
+@derive(std.Eq, std.Show)
+pub struct OutputDescriptor {
+    /// Stable within the World, including across mode changes.
+    pub id: u32
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub refresh_mhz: u32 = 60000
+    pub scale_x120: u32 = 120
+    pub logical_x: i32 = 0
+    pub logical_y: i32 = 0
+    pub physical_w_mm: u32 = 0
+    pub physical_h_mm: u32 = 0
+    pub synthetic: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub enum OutputChange {
+    Added { output: OutputDescriptor }
+    Updated { output: OutputDescriptor }
+    Removed { id: u32 }
+}
+
+/// Apply the same classification to registry announcements and binds. Core includes wl_output;
+/// OutputControl means changing physical outputs, not reading their geometry.
+@derive(Copy, std.Eq, std.Show)
+pub enum GlobalClass {
+    Core
+    XdgShell
+    Dmabuf
+    Syncobj
+    Seat
+    DataDevice
+    DataControl
+    Screencopy
+    ImageCopyCapture
+    VirtualKeyboard
+    VirtualPointer
+    LayerShell
+    SessionLock
+    InputMethod
+    OutputControl
+    ForeignToplevel
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct GlobalScopePolicy {
+    priv scope: WorldKind
+}
+
+pub fn GlobalScopePolicy.human() -> GlobalScopePolicy { GlobalScopePolicy { scope: .Human } }
+pub fn GlobalScopePolicy.agent() -> GlobalScopePolicy { GlobalScopePolicy { scope: .Agent } }
+
+/// Permission to bind within this World only. Backend availability is a separate check.
+pub fn GlobalScopePolicy.allows(policy: GlobalScopePolicy, global: GlobalClass) -> bool {
+    match global {
+        .Core | .XdgShell | .Dmabuf | .Syncobj | .Seat | .DataDevice | .DataControl |
+        .Screencopy | .ImageCopyCapture | .VirtualKeyboard | .VirtualPointer => true
+        .LayerShell | .SessionLock | .InputMethod | .OutputControl | .ForeignToplevel => policy.scope is .Human
+    }
+}
+
+pub struct WorldConfig {
+    pub id: WorldId
+    pub kind: WorldKind
+    pub socket_name: str
+    pub seat_name: str
+    pub focus_policy: FocusPolicy
+    pub visible_pacing: FramePacingPolicy = .VblankDriven
+    pub hidden_pacing: FramePacingPolicy
+    pub globals: GlobalScopePolicy
+    pub initial_outputs: Vec<OutputDescriptor> = []
+}
+
+/// Inclusive limits per connection. Plane counts are totals across client buffers, not per image.
+@derive(Copy, std.Eq, std.Show)
+pub struct ClientQuota {
+    pub max_objects: u32
+    pub max_surfaces: u32
+    pub max_pending_outbound_bytes: u64 = MAX_TX_BACKLOG
+    pub max_dmabuf_planes: u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ClientUsage {
+    pub objects: u32 = 0
+    pub surfaces: u32 = 0
+    pub pending_outbound_bytes: u64 = 0
+    pub dmabuf_planes: u32 = 0
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QuotaExceeded {
+    Objects
+    Surfaces
+    PendingOutboundBytes
+    DmabufPlanes
+}
+
+pub fn ClientQuota.check_usage(quota: ClientQuota, usage: ClientUsage) fails { QuotaExceeded } {
+    if usage.objects > quota.max_objects { fail .Objects }
+    if usage.surfaces > quota.max_surfaces { fail .Surfaces }
+    if usage.pending_outbound_bytes > quota.max_pending_outbound_bytes { fail .PendingOutboundBytes }
+    if usage.dmabuf_planes > quota.max_dmabuf_planes { fail .DmabufPlanes }
+}
+
+/// DRM timeline point. The poller owns the eventfd, not the queue; release points need no watch.
+@derive(Copy, std.Eq, std.Show)
+pub struct SyncPoint {
+    pub timeline_id: u32
+    pub point: u64
+    pub eventfd: i32 = -1
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CommitBlocker {
+    None
+    SyncobjAcquire { point: SyncPoint }
+}
+
+/// The compositor retains the actual surface-state snapshot under (surface, commit_seq).
+@derive(std.Eq, std.Show)
+pub struct PendingCommit {
+    pub surface: SurfaceId
+    pub commit_seq: u64
+    pub blocker: CommitBlocker = .None
+    pub release_point: Option<SyncPoint> = .None
+    /// Set by the queue, not the submitting client.
+    pub ready: bool = false
+}
+
+pub struct CommitQueue {
+    /// SurfaceTable assigns these keys, never the client.
+    priv pending: Map<SurfaceId, Vec<PendingCommit>>
+}
+
+pub fn CommitQueue.new() -> CommitQueue { CommitQueue { pending: Map.new() } }
+
+/// FIFO is arrival order, not a sort on commit_seq. Only an acquire notification can lift a blocker.
+pub fn CommitQueue.enqueue(mut q: CommitQueue, move commit: PendingCommit) {
+    commit.ready = commit.blocker is .None
+    q.pending.push_entry(commit.surface, move commit)
+}
+
+/// Called after poll reports a registered acquire eventfd. Release fences never unblock an acquire.
+pub fn CommitQueue.mark_signaled(mut q: CommitQueue, eventfd: i32) {
+    if eventfd < 0 { return }
+    let queues = q.pending.values_view_mut()
+    for fifo in mut queues {
+        for entry in mut fifo {
+            if entry.blocker is .SyncobjAcquire { point } {
+                if point.eventfd == eventfd { entry.ready = true }
+            }
+        }
+    }
+}
+
+/// Return just the ready prefix, preserving both the blocked head and everything after it.
+pub fn CommitQueue.drain_ready(mut q: CommitQueue, surface: SurfaceId) -> Vec<PendingCommit> {
+    let .Some(fifo) = q.pending.remove(surface) else { return [] }
+    let count: u64 = 0
+    for entry in fifo {
+        if !entry.ready { break }
+        count += 1
+    }
+    if count == fifo.len() { return move fifo }
+    if count == 0 {
+        q.pending.insert(surface, move fifo)
+        return []
+    }
+    q.pending.insert(surface, fifo.slice(count, fifo.len()))
+    fifo.slice(0, count)
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct GpuBufferId {
+    pub raw: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ClientSyncMode {
+    ExplicitSyncobj
+    ImplicitLegacy
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DmaBufPlaneDesc {
+    pub fd: i32
+    pub offset: u32
+    pub stride: u32
+    pub modifier: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct DmaBufDesc {
+    pub width: u32
+    pub height: u32
+    pub fourcc: u32
+    /// Dense, in plane-index order. Descriptors are borrowed during import.
+    pub planes: Vec<DmaBufPlaneDesc>
+    pub sync_mode: ClientSyncMode
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BufferDescError {
+    ZeroSize
+    PlaneCount
+    InvalidPlane
+    InvalidModifier
+    OutOfBounds
+}
+
+/// One fstat size per plane. The backend additionally checks format and modifier support.
+pub fn DmaBufDesc.validate(desc: DmaBufDesc, file_sizes: [u64]) fails { BufferDescError } {
+    if desc.width == 0 || desc.height == 0 { fail .ZeroSize }
+    let n = desc.planes.len()
+    if n == 0 || n > MAX_DMABUF_PLANES.to_u64() || file_sizes.len != n { fail .PlaneCount }
+    for i in 0..n {
+        let plane = desc.planes[i]
+        if plane.fd < 0 || plane.stride == 0 { fail .InvalidPlane }
+        if plane.modifier == DRM_FORMAT_MOD_INVALID || plane.modifier != desc.planes[0].modifier {
+            fail .InvalidModifier
+        }
+        // Subtract only after checking offset. Even a full u32 by u32 product fits in u64.
+        let offset = plane.offset.to_u64()
+        let size = file_sizes[i]
+        if offset > size || plane.stride.to_u64() * desc.height.to_u64() > size - offset { fail .OutOfBounds }
+    }
+}
+
+/// Store-local handles, not client object numbers. No GPU readback is implied by a commit.
+@derive(Copy, std.Eq, std.Show)
+pub enum CompositorBuffer {
+    Shm { buffer_id: u32, width: u32, height: u32 }
+    Gpu { handle: GpuBufferId, width: u32, height: u32, fourcc: u32, modifier: u64, sync_mode: ClientSyncMode }
+}
+
+/// Shared across Worlds. Implementations retain their own references until release, even if the
+/// client destroys its wl_buffer early. The caller closes submitted plane fds after import.
+pub service BufferStore {
+    /// Register a validated ShmStore buffer under a store-local slot. Leave pixel access to pread.
+    fn import_shm(buffer: ShmBuffer) -> CompositorBuffer fails { ShmError }
+    /// Validate against fstat sizes before import; duplicate any descriptors retained by the store.
+    fn import_dmabuf(desc: DmaBufDesc) -> CompositorBuffer fails { BufferDescError, DmabufError }
+    /// Retire the handle after the last compositor use, not at wl_buffer.destroy.
+    fn release(buffer: CompositorBuffer)
+}
