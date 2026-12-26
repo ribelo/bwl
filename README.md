@@ -62,6 +62,7 @@ deps: [
 With Blood `0.0.23` and `clang` on `PATH`:
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood lint
@@ -70,6 +71,7 @@ blood lint
 Or inside the Nix devShell (provides Blood `0.0.23`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
 
 ```sh
+nix develop --accept-flake-config -c blood pkg fetch
 nix develop --accept-flake-config -c blood check
 nix develop --accept-flake-config -c blood test
 nix develop --accept-flake-config -c blood lint
