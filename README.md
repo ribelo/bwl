@@ -17,22 +17,22 @@ Status: **0.0.1 experimental**. Built and tested with Blood `0.0.23` on `x86_64`
 | `proto_xml.blood`, `codegen.blood`, `gen_main.blood` | Protocol XML parser and typed server/client encoder-decoder code generator |
 | `proto/*.blood` | 12 generated protocol bindings (core Wayland, XDG shell, text input, viewporter, decorations, dmabuf, wlr screencopy/virtual input, ext capture) |
 | `server.blood`, `transport.blood`, `object_map.blood` | Non-blocking `std.sys.Poll` `AF_UNIX` server with `SecureMap` object registries, `SO_PEERCRED` client PIDs, per-client fault isolation, and fd cleanup on disconnect |
-| `surface.blood`, `seat.blood` | Pure-Blood double-buffered surface trees, subsurfaces, `xdg_toplevel`/`xdg_popup` configure handshakes, `wl_region` input regions, focus policies, XKB keymaps, `zwp_text_input_v3`, high-res wheel, and clipboard state machines (exhaustively model-checked via `pkg/verify`) |
-| `shm.blood`, `dmabuf.blood`, `compositor.blood` | Headless `wl_shm` + optional `zwp_linux_dmabuf_v1` v4 compositor, single-`pread` safe buffer reads, 8-wide SIMD `Argb8888`/`Xrgb8888` compositing, viewport crop/scale blitting, 60 Hz frame pacing, window-local `damage_rects`, and app-owned clipboard reads |
+| `surface.blood`, `seat.blood` | Pure-Blood double-buffered surface trees, subsurfaces, `xdg_toplevel`/`xdg_popup` configure handshakes, `wl_region` input regions, focus policies, XKB keymaps, `zwp_text_input_v3`, high-res wheel, and clipboard state machines (surface state machines exhaustively model-checked via `pkg/verify`; seat enter/leave pairing property-tested via `verify.property`) |
+| `shm.blood`, `dmabuf.blood`, `compositor.blood` | Headless `wl_shm` + optional `zwp_linux_dmabuf_v1` v4 compositor, `pread`-based safe buffer reads, 8-wide SIMD `Argb8888`/`Xrgb8888` compositing, viewport crop/scale blitting, 60 Hz frame pacing, window-local `WindowDamaged.rects`, and app-owned clipboard reads |
 | `client.blood`, `client_types.blood` | Pure-Blood `WaylandWindow` client talking directly to host compositors (`niri`, `weston`, or `bwl`) over `wl_shm` with SIMD `RGBA8 -> Xrgb8888` presentation |
 | `scm.blood`, `c/scm_rights.c` | Minimal C23 FFI shim confined to `sendmsg`/`recvmsg` `SCM_RIGHTS`, `memfd_create`, and `pread` |
 
 ## Generated protocol bindings (`proto/`)
 
 - Core & shell: `wayland`, `xdg_shell`, `xdg_decoration_v1`, `viewporter`
-- Input & buffers: `text_input_v3`, `linux_dmabuf_v1` (v4 feedback + `create`/`create_immed`)
-- Screen capture & virtual input (client bindings used directly by `skybleed`'s native `niri` backend): `wlr_screencopy_v1`, `wlr_virtual_pointer_manager_v1` (`wlr_virtual_pointer_v1`), `zwp_virtual_keyboard_manager_v1` (`virtual_keyboard_v1`), `ext_foreign_toplevel_list_v1`, `ext_image_capture_source_v1`, `ext_image_copy_capture_v1`
+- Input & buffers: `text_input_v3`, `linux_dmabuf_v1` (bindings generated through v6; compositor advertises v4 feedback + `create`/`create_immed`)
+- Screen capture & virtual input (client bindings used directly by `skybleed`'s native `niri` backend): `wlr_screencopy_v1`, `zwlr_virtual_pointer_manager_v1` / `zwlr_virtual_pointer_v1` (`proto/wlr_virtual_pointer_v1.blood`), `zwp_virtual_keyboard_manager_v1` (`proto/virtual_keyboard_v1.blood`), `ext_foreign_toplevel_list_v1`, `ext_image_capture_source_v1`, `ext_image_copy_capture_v1`
 
 ## What works
 
 - **Headless compositor (`compositor.blood`):** Advertises 10 core globals (`wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base`, `wl_seat`, `wl_data_device_manager`, `wl_output`, `zwp_text_input_manager_v3`, `wp_viewporter`, `zxdg_decoration_manager_v1`), plus `zwp_linux_dmabuf_v1` v4 whenever a non-empty `DmabufBackend` layer is wired (`DmabufBackend.Disabled` by default, or zero-GPU-dep `DmabufBackend.Linear` using `mmap` + `DMA_BUF_IOCTL_SYNC`).
-- **Focus & input (`seat.blood`):** `PerClientSpoofed` (simultaneous active clients for headless agent sessions) and `SingleActive` (traditional compositor focus), US XKB keymap with Caps/Num/Scroll Lock modifiers, dynamic BMP Unicode XKB keymaps (`xkb_keymap_with_unicode` / `Compositor.set_unicode_keymap`) for direct UTF-8 key taps without touching the clipboard, `zwp_text_input_v3`, implicit pointer grab during drags, popup/subsurface hit-testing, and `axis_source` + `axis_value120` wheel events.
-- **Safe, fast rendering (`shm.blood`):** Single-`pread` buffer reads (no `SIGBUS` on truncated unsealed client memfds), 8-wide SIMD blitting, window-local damage rectangle tracking on `WindowDamaged`, and 60 Hz synthetic frame callbacks.
+- **Focus & input (`seat.blood`):** `PerClientSpoofed` (simultaneous active clients for headless agent sessions) and `SingleActive` (traditional compositor focus), US XKB keymap with Caps/Num/Scroll Lock modifiers, dynamic full-Unicode XKB keymaps up to `0x10ffff` (`xkb_keymap_with_unicode` / `Compositor.set_unicode_keymap`) for direct UTF-8 key taps without touching the clipboard, `zwp_text_input_v3`, implicit pointer grab during drags, popup/subsurface hit-testing, and `axis_source` + `axis_value120` wheel events.
+- **Safe, fast rendering (`shm.blood`):** `pread`-based buffer reads (no `SIGBUS` on truncated unsealed client memfds), 8-wide SIMD blitting, window-local damage rectangles on `WindowDamaged.rects`, and 60 Hz synthetic frame callbacks.
 - **Verified live clients:** `wayland-info`, `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), Qt6 (`kcalc`), and `es2gears_wayland` (Mesa EGL dmabuf @ ~62 FPS on AMD `renderD128`).
 
 ## Known limitations
