@@ -2772,32 +2772,34 @@ test "compositor live: wayland-info lists every global and exits 0" {
 test "compositor live: wayland-info reads the dmabuf feedback and exits 0" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live,
-        DmabufBackend.Linear(.Some("/dev/dri/renderD128"))
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, SocketIo.Live
     } {
-        let dir = short_dir_open("c")?
-        defer short_dir_close(move dir)
-        let path = short_dir_join(dir, "bwl-test-info")
-        let poller = std.sys.Poll.open()?
-        defer { std.sys.Poll.close(mut poller) ?? () }
-        let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
-        defer Compositor.close(move c, mut poller)
-        let child = spawn_client(std.path.parent(path)?, "bwl-test-info", ["wayland-info", "-i", "zwp_linux_dmabuf_v1"])?
-        defer std.sys.IoChild.abort(move child)
-        let out: Vec<CompositorEvent> = []
-        let start = std.sys.Clock.now()
-        let status: Option<std.sys.Exit> = .None
-        while status is .None && std.sys.Clock.now() - start < 10_000_000_000 {
-            c.step(mut poller, .Some(20_000_000), 0, mut out)?
-            status = child.try_wait()?
+        let node = if std.sys.Fs.exists("/dev/dri/renderD128")? { "/dev/dri/renderD128" } else { "/dev/null" }
+        provide { DmabufBackend.Linear(.Some(node)) } {
+            let dir = short_dir_open("c")?
+            defer short_dir_close(move dir)
+            let path = short_dir_join(dir, "bwl-test-info")
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let c = Compositor.bind(path, CompositorConfig {}, mut poller)?
+            defer Compositor.close(move c, mut poller)
+            let child = spawn_client(std.path.parent(path)?, "bwl-test-info", ["wayland-info", "-i", "zwp_linux_dmabuf_v1"])?
+            defer std.sys.IoChild.abort(move child)
+            let out: Vec<CompositorEvent> = []
+            let start = std.sys.Clock.now()
+            let status: Option<std.sys.Exit> = .None
+            while status is .None && std.sys.Clock.now() - start < 10_000_000_000 {
+                c.step(mut poller, .Some(20_000_000), 0, mut out)?
+                status = child.try_wait()?
+            }
+            let text = std.bytes.Bytes.new()
+            while child.read_stdout_within(mut text, 1_000_000_000)? > 0 {}
+            let listing = text.to_str()?
+            std.sys.Stdio.eprintln("wayland-info: \n$listing")
+            assert status is .Some(.Code { code: 0 })
+            assert listing.contains("interface: 'zwp_linux_dmabuf_v1',")
+            for name in ["'AR24'", "'XR24'", "'AB24'", "'XB24'"] { assert listing.contains(name) }
         }
-        let text = std.bytes.Bytes.new()
-        while child.read_stdout_within(mut text, 1_000_000_000)? > 0 {}
-        let listing = text.to_str()?
-        std.sys.Stdio.eprintln("wayland-info: \n$listing")
-        assert status is .Some(.Code { code: 0 })
-        assert listing.contains("interface: 'zwp_linux_dmabuf_v1',")
-        for name in ["'AR24'", "'XR24'", "'AB24'", "'XB24'"] { assert listing.contains(name) }
     }
 }
 
