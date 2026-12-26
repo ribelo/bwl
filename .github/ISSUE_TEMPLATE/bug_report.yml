@@ -1,0 +1,22 @@
+name: Bug report
+description: Report a protocol, compositor, or client bug
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Minimal command, Wayland client, or test case that reproduces the issue.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Blood version, Linux kernel, Wayland client / compositor"
