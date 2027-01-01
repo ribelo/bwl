@@ -163,7 +163,7 @@ pub linear struct WaylandWindow {
 }
 
 /// [[SocketIo]] for one connected socket, from the two services every client operation holds.
-priv layer ClientSocketIo: SocketIo needs { std.sys.Net, ScmSys } {
+priv layer ClientSocketIo: SocketIo needs { std.sys.Net, ScmSys, std.os.Libc } {
     fn listen(path: str, _backlog: i32) -> i32 fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOSYS, path)
     }
@@ -215,7 +215,7 @@ pub fn resolve_wayland_socket() -> str needs { std.sys.Env } fails { ClientError
 /// Waits for the compositor, up to five seconds at a time without an answer. `poller` is not waited on
 /// before the window is ready, so none of its other events are lost.
 pub fn WaylandWindow.connect_path(socket_path: str, config: ClientWindowConfig, mut poller: std.sys.Poller, poll_token: std.sys.Token) -> WaylandWindow
-    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys, std.os.Libc } fails { ClientError } {
     let w = open_connection(socket_path, config, poll_token)?
     errdefer discard_window(move w)
     // A poller of its own: waiting on the caller's would swallow its other events.
@@ -233,7 +233,7 @@ pub fn WaylandWindow.connect_path(socket_path: str, config: ClientWindowConfig, 
 
 /// [[WaylandWindow.connect_path]] to the socket [[resolve_wayland_socket]] finds.
 pub fn WaylandWindow.connect_env(config: ClientWindowConfig, mut poller: std.sys.Poller, poll_token: std.sys.Token) -> WaylandWindow
-    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys, std.os.Libc } fails { ClientError } {
     WaylandWindow.connect_path(resolve_wayland_socket()?, config, mut poller, poll_token)?
 }
 
@@ -242,7 +242,7 @@ pub fn WaylandWindow.connect_env(config: ClientWindowConfig, mut poller: std.sys
 /// What the socket does not take at once goes out with the next step. A caller that waits on the poller itself
 /// should therefore call [[WaylandWindow.step_ready]], with no readiness, before it waits again. A connection
 /// that broke is reported by the next step, which knows why.
-pub fn WaylandWindow.present_rgba(mut w: WaylandWindow, canvas: PixelCanvas) needs { std.sys.Net, ScmSys } fails { ClientError } {
+pub fn WaylandWindow.present_rgba(mut w: WaylandWindow, canvas: PixelCanvas) needs { std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     w.check_open()?
     let size = frame_bytes(canvas)?
     let (width, height) = (canvas.width.to_i32(), canvas.height.to_i32())
@@ -277,7 +277,7 @@ pub fn WaylandWindow.present_rgba(mut w: WaylandWindow, canvas: PixelCanvas) nee
     let _ = w.flush()
 }
 
-priv fn WaylandWindow.destroy_buffer(mut w: WaylandWindow, id: u32) needs { std.sys.Net } fails { ClientError } {
+priv fn WaylandWindow.destroy_buffer(mut w: WaylandWindow, id: u32) needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     w.queue() { mut m => try bwl.proto.wayland.encode_wl_buffer_destroy(mut m, id) }?
     w.retire(id)
 }
@@ -291,7 +291,7 @@ priv fn close_ring_file(move file: Option<std.os.Fd>) needs { std.sys.Net } {
 
 /// Forget busy objects here. Their releases still find them in the window's object table.
 priv fn WaylandWindow.resize_ring(mut w: WaylandWindow, width: u32, height: u32, size: i32)
-    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     for slot in w.ring.slots {
         if !slot.busy { w.destroy_buffer(slot.obj)? }
     }
@@ -319,7 +319,7 @@ priv fn WaylandWindow.resize_ring(mut w: WaylandWindow, width: u32, height: u32,
 }
 
 priv fn WaylandWindow.create_buffers(mut w: WaylandWindow, move file: std.os.Fd, width: i32, height: i32, size: i32, count: i32) -> Vec<ShmSlot>
-    needs { std.sys.Net } fails { ClientError } {
+    needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     let raw = std.os.into_raw(move file)
     let shm = w.shm_obj
     let pool = w.new_object(.Inert)
@@ -342,7 +342,7 @@ priv fn WaylandWindow.create_buffers(mut w: WaylandWindow, move file: std.os.Fd,
 }
 
 priv fn WaylandWindow.write_frame(mut w: WaylandWindow, width: i32, height: i32, size: i32) -> u32
-    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     for slot in mut w.ring.slots {
         if !slot.busy && std.os.borrow_fd_opt(w.ring.memfd) is .Some(fd) {
             scm_pwrite_exact(fd.raw_fd(), w.xrgb_scratch, slot.offset.to_u64()) catch {
@@ -369,7 +369,7 @@ priv fn WaylandWindow.write_frame(mut w: WaylandWindow, width: i32, height: i32,
 /// A failure ends the connection, as does the `Disconnected` event. `out` still holds the events that came
 /// before it, and every later call fails.
 pub fn WaylandWindow.step(mut w: WaylandWindow, mut poller: std.sys.Poller, timeout_ns: Option<u64>, mut out: Vec<ClientEvent>)
-    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     out.clear()
     w.check_open()?
     // A broken socket ends the wait at once, and the turn after it tells why.
@@ -392,7 +392,7 @@ pub fn WaylandWindow.step(mut w: WaylandWindow, mut poller: std.sys.Poller, time
 /// of the event under [[WaylandWindow.poll_token]] (with `error` folded into `hangup`). Otherwise
 /// behaves identically to [[WaylandWindow.step]].
 pub fn WaylandWindow.step_ready(mut w: WaylandWindow, mut poller: std.sys.Poller, ready: ClientPollReady, mut out: Vec<ClientEvent>)
-    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     out.clear()
     w.check_open()?
     out.append_copy(w.early)
@@ -421,13 +421,13 @@ pub fn WaylandWindow.poll_token(w: WaylandWindow) -> std.sys.Token {
 }
 
 /// Disconnects, which closes the window, and releases everything. Frames not yet sent are dropped.
-pub fn WaylandWindow.close(move w: WaylandWindow, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+pub fn WaylandWindow.close(move w: WaylandWindow, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     std.sys.Poll.deregister(mut poller, w.raw_sock()) ?? ()
     discard_window(move w)
 }
 
 /// Closes the socket and every descriptor the window owns.
-priv fn discard_window(move w: WaylandWindow) needs { std.sys.Net } {
+priv fn discard_window(move w: WaylandWindow) needs { std.sys.Net, std.os.Libc } {
     for fd in w.buf.drain_unclaimed_fds() {
         std.sys.Net.close_quiet(move std.os.from_raw(fd))
     }
@@ -497,7 +497,7 @@ priv fn WaylandWindow.update_interest(mut w: WaylandWindow, mut poller: std.sys.
 }
 
 /// Asks for the globals, and for a sign that all of them were sent.
-priv fn WaylandWindow.start_registry(mut w: WaylandWindow) needs { std.sys.Net } fails { ClientError } {
+priv fn WaylandWindow.start_registry(mut w: WaylandWindow) needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     let registry = w.new_object(.Registry)
     let callback = w.new_object(.SyncCallback)
     w.queue() { mut m =>
@@ -509,7 +509,7 @@ priv fn WaylandWindow.start_registry(mut w: WaylandWindow) needs { std.sys.Net }
 }
 
 /// Binds the globals and creates the window. Its first commit has no buffer and asks for a configure.
-priv fn WaylandWindow.create_window(mut w: WaylandWindow, config: ClientWindowConfig) needs { std.sys.Net } fails { ClientError } {
+priv fn WaylandWindow.create_window(mut w: WaylandWindow, config: ClientWindowConfig) needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     let compositor = w.bind_global(w.globals.compositor, .Inert, bwl.proto.wayland.WL_COMPOSITOR_INTERFACE, CLIENT_COMPOSITOR_VERSION)?
     let shm = w.bind_global(w.globals.shm, .Inert, bwl.proto.wayland.WL_SHM_INTERFACE, CLIENT_SHM_VERSION)?
     let wm_base = w.bind_global(w.globals.wm_base, .WmBase, bwl.proto.xdg_shell.XDG_WM_BASE_INTERFACE, CLIENT_WM_BASE_VERSION)?
@@ -538,7 +538,7 @@ priv fn WaylandWindow.create_window(mut w: WaylandWindow, config: ClientWindowCo
 
 /// Binds `global`, in a version both sides know. Answers the new object's ID, as `name`, and that version.
 priv fn WaylandWindow.bind_global(mut w: WaylandWindow, global: Option<ClientGlobal>, kind: ClientObjectKind, interface: str, supported: u32) -> ClientGlobal
-    needs { std.sys.Net } fails { ClientError } {
+    needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     let .Some(found) = global else { fail .MissingGlobal { interface: interface.clone() } }
     let version = std.num.min(found.version, supported)
     let id = w.new_object(kind)
@@ -551,7 +551,7 @@ priv fn WaylandWindow.bind_global(mut w: WaylandWindow, global: Option<ClientGlo
 
 /// Runs turns on `poller` until `done`, keeping the events for the first step.
 priv fn WaylandWindow.await_handshake(mut w: WaylandWindow, mut poller: std.sys.Poller, done: (WaylandWindow) -> bool)
-    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     let kept: Vec<ClientEvent> = []
     let out: Vec<ClientEvent> = []
     let idle: u64 = 0
@@ -593,7 +593,7 @@ priv fn WaylandWindow.retire(mut w: WaylandWindow, id: u32) {
 
 /// Queues the requests `build` writes. The window owns their descriptors from now on, also on failure, which
 /// only a string that has no wire form (a NUL inside, too long) can cause.
-priv fn WaylandWindow.queue(mut w: WaylandWindow, build: (mut WireWriter) -> Result<(), WireError>) needs { std.sys.Net } fails { ClientError } {
+priv fn WaylandWindow.queue(mut w: WaylandWindow, build: (mut WireWriter) -> Result<(), WireError>) needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     let m = WireWriter.new()
     if build(mut m) is .Err(e) {
         for fd in m.fds {
@@ -605,14 +605,14 @@ priv fn WaylandWindow.queue(mut w: WaylandWindow, build: (mut WireWriter) -> Res
 }
 
 /// Sends what the socket takes. Returns whether the connection still takes requests.
-priv fn WaylandWindow.flush(mut w: WaylandWindow) -> bool needs { std.sys.Net, ScmSys } {
+priv fn WaylandWindow.flush(mut w: WaylandWindow) -> bool needs { std.sys.Net, ScmSys, std.os.Libc } {
     let fd = w.raw_sock()
     provide { ClientSocketIo } { (try w.buf.flush(fd)).is_ok() }
 }
 
 /// Sends, receives, handles, and sends the answers. `ended` says the poller saw a hangup.
 priv fn WaylandWindow.turn(mut w: WaylandWindow, ready: bool, ended: bool, mut out: Vec<ClientEvent>)
-    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     let sending = w.flush()
     if ready || ended || !sending {
         w.receive(ended || !sending, mut out)?
@@ -625,7 +625,7 @@ priv fn WaylandWindow.turn(mut w: WaylandWindow, ready: bool, ended: bool, mut o
 
 /// Reads and handles what arrived. With `ended`, nothing more will come once the socket is empty.
 priv fn WaylandWindow.receive(mut w: WaylandWindow, ended: bool, mut out: Vec<ClientEvent>)
-    needs { std.sys.Net, ScmSys } fails { ClientError } {
+    needs { std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     // `SCM_MAX_FDS` slots; an array length must be a literal.
     let fds: [i32; 64] = [-1; 64]
     let sock = w.raw_sock()
@@ -654,7 +654,7 @@ priv fn WaylandWindow.receive(mut w: WaylandWindow, ended: bool, mut out: Vec<Cl
 }
 
 /// Handles every whole message received.
-priv fn WaylandWindow.handle_messages(mut w: WaylandWindow, mut out: Vec<ClientEvent>) needs { std.sys.Net } fails { ClientError } {
+priv fn WaylandWindow.handle_messages(mut w: WaylandWindow, mut out: Vec<ClientEvent>) needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     loop {
         let head = w.buf.peek_frame() catch { e => fail .Protocol { detail: "malformed message header: $e" } }
         let .Some(header) = head else { return }
@@ -699,7 +699,7 @@ priv fn decode_host_event(kind: ClientObjectKind, data: [u8], fds: [i32]) -> Opt
 
 /// Handles one event of object `id`.
 priv fn WaylandWindow.handle_event(mut w: WaylandWindow, id: u32, object: ClientObject, event: HostEvent, mut out: Vec<ClientEvent>)
-    needs { std.sys.Net } fails { ClientError } {
+    needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     if event is .Keyboard(.Keymap { fd, .. }) {
         // Key codes are passed on raw, so the keymap has no use here.
         std.sys.Net.close_quiet(move std.os.from_raw(fd))
@@ -776,7 +776,7 @@ priv fn WaylandWindow.note_global(mut w: WaylandWindow, global: ClientGlobal, in
 }
 
 /// Creates or releases the keyboard and pointer as the seat gains or loses them.
-priv fn WaylandWindow.update_input(mut w: WaylandWindow, capabilities: u32) needs { std.sys.Net } fails { ClientError } {
+priv fn WaylandWindow.update_input(mut w: WaylandWindow, capabilities: u32) needs { std.sys.Net, std.os.Libc } fails { ClientError } {
     let seat = w.seat_obj
     let has_keyboard = (capabilities & bwl.proto.wayland.WL_SEAT_CAPABILITY_KEYBOARD) != 0
     if has_keyboard && w.keyboard_obj == 0 {

@@ -5,7 +5,7 @@
 
 Pure-[Blood](https://blood-lang.org/) Wayland wire protocol, XML code generator, multi-World `wl_shm` / `zwp_linux_dmabuf_v1` compositor library, and native Wayland client library (`namespace bwl`). Zero `libwayland-server`, zero `libwayland-client`, zero `wlroots`, and zero `unsafe` in `.blood` outside a small Linux C23 FFI shim for `SCM_RIGHTS` / `memfd_create` / `pread` (`c/scm_rights.c`).
 
-Status: **0.1.0**. Built and tested with Blood `0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`) on `x86_64` Linux (**445** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
+Status: **0.1.0**. Built and tested with Blood `0.0.30` (`c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`) on `x86_64` Linux (**445** uncached tests, all passing under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, **0** lint findings, **43** deterministically generated protocol modules in `proto/` — see `proto/PROVENANCE.md`).
 
 ## Slow-Client Transport Benchmark ([`docs/transport-benchmarks.md`](docs/transport-benchmarks.md))
 
@@ -113,7 +113,7 @@ defer bwl.WaylandWindow.close(move win, mut poller)
 
 ## Development & verification
 
-With Blood `0.0.28` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.28`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
+With Blood `0.0.30` and `clang` on `PATH`, or via the Nix devShell (which provides Blood `0.0.30`, `clang`, `wayland-protocols`, `wlr-protocols`, `wayland-utils`, and `foot`):
 
 ```sh
 nix develop --accept-flake-config -c blood pkg fetch

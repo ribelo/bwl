@@ -39,38 +39,49 @@ priv struct HostFrame {
 }
 
 priv fn open_window(path: str, config: ClientWindowConfig) -> WindowUnderTest
-    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys, std.os.Libc } fails { ClientError } {
     let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let window = WaylandWindow.connect_path(path, config, mut poller, WINDOW_TOKEN)?
     WindowUnderTest { window: move window, poller: move poller }
 }
 
-/// [[open_window]] on the socket the environment names.
-priv fn open_window_env(config: ClientWindowConfig) -> WindowUnderTest
-    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys } fails { ClientError } {
+/// Connects to the socket the environment names, and leaves the window to [[watch_window]].
+/// A task cannot return a poller, which is move-only.
+priv fn open_unwatched(config: ClientWindowConfig) -> WaylandWindow
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, ScmSys, std.os.Libc } fails { ClientError } {
     let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
-    errdefer { std.sys.Poll.close(mut poller) ?? () }
-    let window = WaylandWindow.connect_env(config, mut poller, WINDOW_TOKEN)?
-    WindowUnderTest { window: move window, poller: move poller }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    WaylandWindow.connect_env(config, mut poller, WINDOW_TOKEN)?
 }
 
-priv fn close_window(move t: WindowUnderTest) needs { std.sys.Poll, std.sys.Net } {
+/// Watches a window of [[open_unwatched]] in a poller of its own.
+priv fn watch_window(move window: WaylandWindow) -> WindowUnderTest needs { std.sys.Poll, std.sys.Net, std.os.Libc } fails { ClientError } {
+    let w = move window
+    errdefer discard_window(move w)
+    let poller = std.sys.Poll.open() catch { e => fail ClientError.Io { detail: "$e" } }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    assert !w.buf.has_pending_tx() && !w.watching_tx
+    std.sys.Poll.register_fd(mut poller, w.sock.borrow(), WINDOW_TOKEN, std.sys.Interest.of(.Readable)) catch { e => fail ClientError.Io { detail: "$e" } }
+    WindowUnderTest { window: move w, poller: move poller }
+}
+
+priv fn close_window(move t: WindowUnderTest) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let WindowUnderTest { window, poller } = move t
     WaylandWindow.close(move window, mut poller)
     std.sys.Poll.close(mut poller) ?? ()
 }
 
 /// Waits for a window whose host failed the test, and closes it.
-priv fn abandon_opening(move opening: std.tasks.Task<WindowUnderTest, ClientError>) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net } {
+priv fn abandon_opening(move opening: std.tasks.Task<WaylandWindow, ClientError>) needs { std.tasks.Tasks, std.sys.Net, std.os.Libc } {
     match move std.tasks.Task.join(move opening) {
-        .Ok(t) => close_window(move t)
+        .Ok(window) => discard_window(move window)
         .Err(_) => ()
     }
 }
 
 /// Steps the window until it has nothing more to do and returns its events.
-priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys.Poll, std.sys.Net, ScmSys } fails { ClientError } {
+priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { ClientError } {
     let got: Vec<ClientEvent> = []
     let out: Vec<ClientEvent> = []
     for _ in 0..4 {
@@ -82,7 +93,7 @@ priv fn drain_window(mut t: WindowUnderTest) -> Vec<ClientEvent> needs { std.sys
 
 /// Lets compositor and window answer each other until both are quiet. Returns the window's events.
 priv fn exchange(mut c: Compositor, mut host: std.sys.Poller, mut seen: Vec<CompositorEvent>, mut t: WindowUnderTest) -> Vec<ClientEvent>
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, ClientError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, ClientError } {
     let got: Vec<ClientEvent> = []
     let out: Vec<CompositorEvent> = []
     for _ in 0..4 {
@@ -177,8 +188,8 @@ priv fn host_globals(mut p: TestPeer, globals: [(str, u32)]) needs { std.sys.Pol
 }
 
 /// Sends `keyboard` a keymap in a new memfd called `name`, keeping no copy of it.
-priv fn host_keymap(p: TestPeer, keyboard: u32, name: std.ffi.CStr) needs { std.sys.Net, ScmSys } fails { std.os.Errno } {
-    let memfd = memfd_from_bytes(name, [59, 0], true)?
+priv fn host_keymap(p: TestPeer, keyboard: u32, name: str) needs { std.sys.Net, ScmSys, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let memfd = provide { std.mem.Arena } { memfd_from_bytes(std.ffi.CStr.from_str(name)?, [59, 0], true)? }
     defer std.sys.Net.close_quiet(move memfd)
     let raw = memfd.borrow().raw_fd()
     let format = bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
@@ -187,8 +198,8 @@ priv fn host_keymap(p: TestPeer, keyboard: u32, name: std.ffi.CStr) needs { std.
 
 /// Plays a compositor with `globals` until the client has acknowledged its first configure, which leaves the
 /// size to it. Before that come a keymap called `keymap` and a ping.
-priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: std.ffi.CStr) -> HostView
-    needs { std.sys.Poll, std.sys.Net, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: str) -> HostView
+    needs { std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, WireError, std.NotFound } {
     host_globals(mut p, globals)?
     host_until(mut p) { q => peer_count(q, host_surface(q), bwl.proto.wayland.WL_SURFACE_REQ_COMMIT) == 1 }?
     let surface = host_surface(p)
@@ -216,23 +227,34 @@ priv fn host_handshake(mut p: TestPeer, globals: [(str, u32)], keymap: std.ffi.C
 }
 
 /// Connects a window to a scripted host of `globals`. Returns the host's end, the IDs, and the window.
-priv fn host_window(dir: ShortTempDir, globals: [(str, u32)], keymap: std.ffi.CStr) -> (TestPeer, HostView, WindowUnderTest)
-    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Poll, std.sys.Net, ScmSys }
-    fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, ClientError } {
+priv fn host_window(dir: ShortTempDir, globals: [(str, u32)], keymap: str) -> (TestPeer, HostView, WindowUnderTest)
+    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Poll, std.sys.Net, ScmSys, std.os.Libc }
+    fails { std.sys.IoError, ClientError } {
     let path = short_dir_join(dir, "host")
     let listener = std.sys.Unix.listen(path, 4)?
     defer std.sys.Net.close_quiet(move listener)
-    let (p, view, joined) = scope {
-        let opening = fork {
-            provide { std.sys.Unix.Live } { open_window(path, ClientWindowConfig { width: 30, height: 20 })? }
+    let (hosted, opened) = scope {
+        // The host is the task: a task cannot return the window's poller, which is move-only.
+        let hosting = fork {
+            provide { std.sys.Unix.Live } {
+                try {
+                    let p = host_accept(listener)?
+                    let view = host_handshake(mut p, globals, keymap)?
+                    (move p, view)
+                } catch {
+                    _ => fail ClientError.Io { detail: "the host failed" },
+                }
+            }
         }
-        errdefer abandon_opening(move opening)
-        let p = host_accept(listener)?
-        let view = host_handshake(mut p, globals, keymap)?
-        (move p, view, std.tasks.Task.join(move opening))
+        let opened = try open_window(path, ClientWindowConfig { width: 30, height: 20 })
+        (std.tasks.Task.join(move hosting), move opened)
     }
-    match move joined {
-        .Ok(t) => (move p, view, move t)
+    match move opened {
+        .Ok(t) => {
+            errdefer close_window(move t)
+            let (p, view) = (move hosted)?
+            (move p, view, move t)
+        }
         .Err(e) => fail e
     }
 }
@@ -268,7 +290,8 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
                     defer done.store(true, std.sync.Ordering.Release)
                     let env = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", runtime_dir.clone()), ("WAYLAND_DISPLAY", "wl")]) ?? std.sys.EnvMap.empty()
                     provide { std.sys.Unix.Live, std.sys.Env.Fixed(move env) } {
-                        open_window_env(ClientWindowConfig { title: "Viewer", app_id: "bwl.viewer", width: 320, height: 200 })?
+                        let config = ClientWindowConfig { title: "Viewer", app_id: "bwl.viewer", width: 320, height: 200 }
+                        open_unwatched(config)?
                     }
                 }
                 errdefer abandon_opening(move opening)
@@ -281,7 +304,7 @@ test "client: a window on a live compositor shows exact pixels, gets exact input
             }
             let id = {
                 let t = match move joined {
-                    .Ok(opened) => move opened
+                    .Ok(window) => watch_window(move window)?
                     .Err(e) => fail e
                 }
                 defer close_window(move t)
@@ -374,7 +397,7 @@ test "client: pings are answered, losing the keyboard is reported, every keymap 
         let dir = short_dir_open("w")?
         defer short_dir_close(move dir)
         let globals = [("wl_shm", 9u32), ("wl_output", 4), ("wl_seat", 99), ("xdg_wm_base", 99), ("wl_compositor", 99), ("wl_seat", 1)]
-        let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-ping")?
+        let (p, view, t) = host_window(dir, globals, "bwl-client-keymap-ping")?
         defer peer_close(mut p)
         defer close_window(move t)
         assert host_bound(p, "wl_compositor")?.1 == 6 && host_bound(p, "wl_shm")?.1 == 1
@@ -388,7 +411,7 @@ test "client: pings are answered, losing the keyboard is reported, every keymap 
         assert t.window.size() == (30, 20)
         assert drain_window(mut t)? == [ClientEvent.Configured { width: 0, height: 0, serial: 42 }]
 
-        host_keymap(p, view.keyboard, c"bwl-client-keymap-ping")?
+        host_keymap(p, view.keyboard, "bwl-client-keymap-ping")?
         peer_send(p) { mut w =>
             try {
                 bwl.proto.xdg_shell.encode_xdg_wm_base_ping(mut w, view.wm_base, 77)?
@@ -405,7 +428,7 @@ test "client: pings are answered, losing the keyboard is reported, every keymap 
 
         // The keyboard goes. What was sent to it before is dropped, its keymap closed all the same.
         peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_seat_capabilities(mut w, view.seat, 1) }?
-        host_keymap(p, view.keyboard, c"bwl-client-keymap-ping")?
+        host_keymap(p, view.keyboard, "bwl-client-keymap-ping")?
         peer_send(p) { mut w =>
             try {
                 bwl.proto.wayland.encode_wl_keyboard_key(mut w, view.keyboard, 3, 6, 31, 0)?
@@ -440,7 +463,7 @@ test "client: frames on an old compositor reuse their IDs, survive a full socket
         let dir = short_dir_open("w")?
         defer short_dir_close(move dir)
         let globals = [("wl_compositor", 3u32), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 4)]
-        let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-old")?
+        let (p, view, t) = host_window(dir, globals, "bwl-client-keymap-old")?
         defer peer_close(mut p)
         defer close_window(move t)
         drain_window(mut t)?
@@ -566,7 +589,7 @@ test "client: four outstanding frames keep distinct pixels and retire on resize 
         let dir = short_dir_open("w")?
         defer short_dir_close(move dir)
         let globals = [("wl_compositor", 4u32), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 4)]
-        let (p, view, t) = host_window(dir, globals, c"bwl-ring-keymap")?
+        let (p, view, t) = host_window(dir, globals, "bwl-ring-keymap")?
         defer peer_close(mut p)
         defer close_window(move t)
         let ids: Vec<u32> = []
@@ -608,7 +631,7 @@ test "client: configures and close requests are reported, and an ended connectio
         let globals = [("wl_compositor", 6u32), ("wl_shm", 2), ("xdg_wm_base", 6), ("wl_seat", 9)]
         let out: Vec<ClientEvent> = []
         {
-            let (p, view, t) = host_window(dir, globals, c"bwl-client-keymap-end")?
+            let (p, view, t) = host_window(dir, globals, "bwl-client-keymap-end")?
             defer peer_close(mut p)
             defer close_window(move t)
             drain_window(mut t)?
@@ -643,7 +666,7 @@ test "client: configures and close requests are reported, and an ended connectio
         }
         let again = short_dir_open("w")?
         defer short_dir_close(move again)
-        let (p, _, t) = host_window(again, globals, c"bwl-client-keymap-end")?
+        let (p, _, t) = host_window(again, globals, "bwl-client-keymap-end")?
         defer close_window(move t)
         drain_window(mut t)?
         peer_close(mut p)
@@ -674,25 +697,31 @@ test "client: connecting fails with its cause and hangs up" {
         defer std.sys.Net.close_quiet(move listener)
         for case in [("wl_compositor", "wl_shm", "xdg_wm_base"), ("wl_shm", "wl_compositor", "xdg_wm_base"), ("xdg_wm_base", "wl_compositor", "wl_shm")] {
             let offered = [(case.1.clone(), 1u32), (case.2.clone(), 1)]
-            let (p, joined) = scope {
-                let opening = fork {
-                    provide { std.sys.Unix.Live } { open_window(path, ClientWindowConfig {})? }
+            let (p, failed) = scope {
+                let hosting = fork {
+                    provide { std.sys.Unix.Live } {
+                        try {
+                            let p = host_accept(listener)?
+                            host_globals(mut p, offered)?
+                            move p
+                        } catch {
+                            _ => fail ClientError.Io { detail: "the host failed" },
+                        }
+                    }
                 }
-                errdefer abandon_opening(move opening)
-                let p = host_accept(listener)?
-                host_globals(mut p, offered)?
-                (move p, std.tasks.Task.join(move opening))
+                let failed: Option<ClientError> = match move (try open_window(path, ClientWindowConfig {})) {
+                    .Ok(t) => {
+                        close_window(move t)
+                        .None
+                    }
+                    .Err(e) => .Some(e)
+                }
+                (std.tasks.Task.join(move hosting)?, failed)
             }
             // The client's end is closed.
             let open = peer_read(mut p) ?? true
             peer_close(mut p)
-            match move joined {
-                .Ok(t) => {
-                    close_window(move t)
-                    assert false
-                }
-                .Err(e) => assert !open && e == ClientError.MissingGlobal { interface: case.0.clone() }
-            }
+            assert !open && failed == .Some(.MissingGlobal { interface: case.0.clone() })
         }
     }
 }

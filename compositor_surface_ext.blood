@@ -191,7 +191,7 @@ priv fn decode_surface_ext(interface: str, version: u32, opcode: u16, mut r: Wir
 }
 
 priv fn compositor_on_surface_ext(mut c: Compositor, at: Target, request: SurfaceExtRequest, mut out: Vec<CompositorEvent>)
-    needs { SocketIo, ScmSys } fails { Fault } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     match request {
         .Viewporter(q) => compositor_on_viewporter(mut c, at, q)?
         .Viewport(q) => compositor_on_viewport(mut c, at, q)?
@@ -1973,7 +1973,7 @@ priv fn compositor_on_color_icc(mut c: Compositor, at: Target, q: bwl.proto.colo
 }
 
 priv fn compositor_on_color_image(mut c: Compositor, at: Target, q: bwl.proto.color_management_v1.WpImageDescriptionV1Request)
-    needs { SocketIo, ScmSys } fails { Fault } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     match q {
         .Destroy => {
             if c.desktop.colors.images.find_index({ image => is_target(image.of, at) }) is .Some(i) {

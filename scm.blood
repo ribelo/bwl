@@ -64,7 +64,7 @@ pub fn scm_recv_raw(sock: i32, mut data: [u8], mut fds: [i32]) -> ScmRecvResult 
 }
 
 /// Creates a `CLOEXEC` anonymous `memfd` initialized with `data`, optionally sealed read-only.
-pub fn memfd_from_bytes(name: std.ffi.CStr, data: [u8], seal_ro: bool) -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+pub fn memfd_from_bytes(name: std.ffi.CStr, data: [u8], seal_ro: bool) -> std.os.Fd needs { ScmSys, std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -74,7 +74,7 @@ pub fn memfd_from_bytes(name: std.ffi.CStr, data: [u8], seal_ro: bool) -> std.os
 }
 
 /// Creates a `CLOEXEC` anonymous `memfd` of `size` bytes (via `ftruncate`), for reusable `wl_shm` pools.
-pub fn memfd_alloc_bytes(name: std.ffi.CStr, size: u64) -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+pub fn memfd_alloc_bytes(name: std.ffi.CStr, size: u64) -> std.os.Fd needs { ScmSys, std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -101,7 +101,7 @@ pub fn scm_pwrite_exact(fd: i32, buf: [u8], offset: u64) needs { ScmSys } fails 
 
 /// Duplicates `fd` with `FD_CLOEXEC` (`fcntl(fd, F_DUPFD_CLOEXEC, 0)`), for passing a `memfd` to a
 /// Wayland compositor while keeping our own descriptor open for subsequent `pwrite` updates.
-pub fn scm_dup_cloexec(fd: i32) -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+pub fn scm_dup_cloexec(fd: i32) -> std.os.Fd needs { ScmSys, std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -110,7 +110,7 @@ pub fn scm_dup_cloexec(fd: i32) -> std.os.Fd needs { ScmSys } fails { std.os.Err
 }
 
 /// Creates a `CLOEXEC | NONBLOCK` OS pipe pair `(read_fd, write_fd)` for Wayland clipboard transfers.
-pub fn scm_pipe_nonblock() -> (std.os.Fd, std.os.Fd) needs { ScmSys } fails { std.os.Errno } {
+pub fn scm_pipe_nonblock() -> (std.os.Fd, std.os.Fd) needs { ScmSys, std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -154,7 +154,7 @@ pub fn scm_fd_size(fd: i32) -> u64 needs { ScmSys } fails { std.os.Errno } {
 }
 
 /// Creates a `CLOEXEC | NONBLOCK` eventfd at 0, for the kernel to signal a DRM timeline point on.
-pub fn scm_eventfd() -> std.os.Fd needs { ScmSys } fails { std.os.Errno } {
+pub fn scm_eventfd() -> std.os.Fd needs { ScmSys, std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }

@@ -114,7 +114,7 @@ priv struct LinearBuffers {
 ///
 /// `render_node` is the path of the DRM render node clients should allocate on, such as
 /// `/dev/dri/renderD128`. Buffers still imported when the layer goes away are closed with it.
-pub layer DmabufBackend.Linear(render_node: Option<str>): DmabufBackend needs { ScmSys, std.sys.Net } {
+pub layer DmabufBackend.Linear(render_node: Option<str>): DmabufBackend needs { ScmSys, std.sys.Net, std.os.Libc } {
     let buffers: std.sync.Shared<std.sync.Mutex<LinearBuffers>> = std.sync.Shared.new_mutex(LinearBuffers { live: Map.new(), next_id: 1 })
     defer linear_close_all(buffers)
 
@@ -153,7 +153,7 @@ pub layer DmabufBackend.Linear(render_node: Option<str>): DmabufBackend needs { 
     }
 }
 
-priv fn linear_close_all(buffers: std.sync.Shared<std.sync.Mutex<LinearBuffers>>) needs { std.sys.Net } {
+priv fn linear_close_all(buffers: std.sync.Shared<std.sync.Mutex<LinearBuffers>>) needs { std.sys.Net, std.os.Libc } {
     let left = std.sync.Shared.with_mutex(buffers) { mut b => std.mem.replace(mut b.live, Map.new()) }
     for buffer in left.values_view() {
         std.sys.Net.close_quiet(move std.os.from_raw(buffer.fd))
@@ -174,7 +174,7 @@ priv fn device_of(path: str) -> Option<u64> needs { ScmSys } {
 
 /// Checks `spec` and duplicates its descriptor. Its last row is read once, so that a buffer that is too
 /// short, or that the CPU cannot read, is refused now, while the client can still choose another kind.
-priv fn linear_import(spec: DmabufSpec) -> LinearBuffer needs { ScmSys } fails { DmabufError } {
+priv fn linear_import(spec: DmabufSpec) -> LinearBuffer needs { ScmSys, std.os.Libc } fails { DmabufError } {
     let (width, height) = (spec.width.to_u64(), spec.height.to_u64())
     if !(spec.format is DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 | DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888) {
         fail .UnsupportedFormat

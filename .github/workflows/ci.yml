@@ -39,11 +39,11 @@ jobs:
           restore-keys: |
             blood-pkg-${{ runner.os }}-
 
-      - name: Blood version (0.0.28)
+      - name: Blood version (0.0.30)
         run: |
           ver="$(nix develop --accept-flake-config -c blood --version)"
           echo "$ver"
-          echo "$ver" | grep -q '^blood 0\.0\.28 '
+          echo "$ver" | grep -q '^blood 0\.0\.30 '
 
       - name: Fetch Blood packages
         run: nix develop --accept-flake-config -c blood pkg fetch

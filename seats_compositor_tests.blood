@@ -7,7 +7,7 @@ priv const DESK_WORLD: WorldId = WorldId { raw: 4 }
 
 /// Drive a request batch through the server, including SCM_RIGHTS and object validation.
 priv fn seat_round(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError } {
     for conn in c.server.clients.values_view() {
         std.sys.test_poll_ready(mut poller, conn.fd, std.sys.ReadySet.of(.Readable))?
     }
@@ -18,7 +18,7 @@ priv fn seat_round(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPee
 /// Extra seats use object blocks 40..49 and 50..59: seat, keyboard, pointer, data,
 /// text, primary selection, data control and cursor shape.
 priv fn seat_join(mut c: Compositor, mut poller: std.sys.Poller, world: WorldId, mut seen: Vec<CompositorEvent>) -> TestPeer
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, std.sys.Unix, ScmSys, DmabufBackend }
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, std.sys.Unix, ScmSys, DmabufBackend, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
     let .Some(i) = c.server.listeners.find_index({ l => l.world == world }) else { fail std.NotFound {} }
     let p = peer_connect(c.server.listeners[i].path)?

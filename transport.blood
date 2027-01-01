@@ -50,7 +50,7 @@ pub service SocketIo default SocketIo.Live {
 }
 
 /// Real `AF_UNIX` sockets.
-pub layer SocketIo.Live: SocketIo needs { std.sys.Unix, std.sys.Net, ScmSys } {
+pub layer SocketIo.Live: SocketIo needs { std.sys.Unix, std.sys.Net, ScmSys, std.os.Libc } {
     fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } {
         nonblocking_raw(move std.sys.Unix.listen_with_mode(path, backlog, 0o600u32)?)?
     }

@@ -613,7 +613,7 @@ priv fn check_keymap(keymap: str) fails { CompositorError } {
 /// invalid keymap. Fails with `.Io` when descriptors run out: the World has the keymap then, but some clients were
 /// not told, and calling again is safe.
 pub fn Compositor.set_world_keymap(mut c: Compositor, world: WorldId, keymap: str)
-    needs { SocketIo, ScmSys } fails { CompositorError } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let at = compositor_known_world(c, world)?
     check_keymap(keymap)?
     c.worlds[at].keymap = .Some(keymap.clone())
@@ -663,7 +663,7 @@ priv fn compositor_has_lent_keymap(c: Compositor, client: ClientId, si: u64) -> 
 }
 
 /// Gives the client's keyboards the keymap of its World, and the modifiers it forgets with the old one.
-priv fn compositor_send_world_keymap(mut c: Compositor, client: ClientId, si: u64) needs { SocketIo, ScmSys } fails { CompositorError } {
+priv fn compositor_send_world_keymap(mut c: Compositor, client: ClientId, si: u64) needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let .Some(at) = compositor_home(c, client) else { return }
     compositor_install_keymap(mut c, client.raw, si, world_keymap_text(c, at, si))?
     // In a `SingleActive` World the modifiers go to whoever has the focus.
@@ -887,7 +887,7 @@ priv fn compositor_take_dynamic_name(mut c: Compositor) -> u32 {
 /// Fails, and changes nothing, for an unknown client or World, and for a client that bound a global the
 /// target does not allow. If keymap descriptors run out, fails with `.Io` after the move.
 pub fn Compositor.rehome_client(mut c: Compositor, client: ClientId, target: WorldId)
-    needs { SocketIo, ScmSys } fails { CompositorError } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let to = compositor_known_world(c, target)?
     let .Some(from) = compositor_home(c, client) else { fail .InvalidInput { detail: "no client ${client.raw}" } }
     if from == to { return }
@@ -1084,7 +1084,7 @@ pub fn Compositor.notify_vblank(mut c: Compositor, world: WorldId, now_ms: u32) 
 /// Fails only when the poller or the listening socket does; the events gathered until then are in `out`,
 /// and calling again is safe.
 pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     out.clear()
     out.append_move(std.mem.replace(mut c.backlog, []))
     compositor_reap_timelines(mut c)
@@ -1093,7 +1093,7 @@ pub fn Compositor.step(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns
 
 /// Does the work of [[Compositor.step]], adding the events to `out`.
 priv fn Compositor.turn(mut c: Compositor, mut poller: std.sys.Poller, timeout_ns: Option<u64>, now_ms: u32, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     c.advance_clock(now_ms)
     c.now_ms = now_ms
     expire_input_grants(mut c)
@@ -1455,14 +1455,14 @@ pub fn Compositor.inject_modifiers(mut c: Compositor, surface: SurfaceId, mods: 
 /// what this one says. Release every key first. A client forgets its modifiers with the old keymap, so
 /// follow with [[Compositor.inject_modifiers]] if any are set. A keyboard made later gets the keymap of its World.
 pub fn Compositor.set_unicode_keymap(mut c: Compositor, surface: SurfaceId, codepoints: [u32])
-    needs { SocketIo, ScmSys } fails { CompositorError } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let (client, _) = compositor_input_target(c, surface)?
     let .Some(at) = compositor_home(c, ClientId { raw: client }) else { return }
     let keymap = if codepoints.is_empty() { world_keymap_text(c, at, 0) } else { xkb_keymap_with_unicode(codepoints)? }
     compositor_install_keymap(mut c, client, 0, keymap)?
 }
 
-priv fn compositor_install_keymap(mut c: Compositor, client: u64, si: u64, keymap: str) needs { SocketIo, ScmSys } fails { CompositorError } {
+priv fn compositor_install_keymap(mut c: Compositor, client: u64, si: u64, keymap: str) needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let text = std.bytes.of_str(keymap)
     text.push(0)
     let size = text.len().to_u32()
@@ -1586,19 +1586,19 @@ pub fn Compositor.get_seat_clipboard(c: Compositor, world: WorldId, seat: SeatId
 /// arrived by then is the result, so a slow client's may be cut short, as may one of over 16 MiB. The
 /// compositor goes on serving its clients meanwhile. The next step reports what happened.
 pub fn Compositor.read_client_clipboard(mut c: Compositor, mut poller: std.sys.Poller, mime: str, timeout_ms: u32) -> Option<std.bytes.Bytes>
-    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend } fails { CompositorError } {
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend, std.os.Libc } fails { CompositorError } {
     c.read_world_clipboard(mut poller, DEFAULT_WORLD, mime, timeout_ms)?
 }
 
 /// [[Compositor.read_client_clipboard]] for the selection of `world`.
 pub fn Compositor.read_world_clipboard(mut c: Compositor, mut poller: std.sys.Poller, world: WorldId, mime: str, timeout_ms: u32) -> Option<std.bytes.Bytes>
-    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend } fails { CompositorError } {
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend, std.os.Libc } fails { CompositorError } {
     c.read_seat_clipboard(mut poller, world, PRIMARY_SEAT, mime, timeout_ms)?
 }
 
 /// The named seat's clipboard, independent of every other seat.
 pub fn Compositor.read_seat_clipboard(mut c: Compositor, mut poller: std.sys.Poller, world: WorldId, seat: SeatId, mime: str, timeout_ms: u32) -> Option<std.bytes.Bytes>
-    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend } fails { CompositorError } {
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend, std.os.Libc } fails { CompositorError } {
     if c.world_suspended(world) { fail .WorldFrozen { world } }
     let .Some(at) = compositor_world_at(c, world) else { return .None }
     let si = world_known_seat(c.worlds[at], seat)?
@@ -1624,7 +1624,7 @@ pub fn Compositor.read_seat_clipboard(mut c: Compositor, mut poller: std.sys.Pol
 /// Reads `pipe` until its writers are gone, `timeout_ms` passed or [[MAX_CLIPBOARD_READ]] is reached, taking
 /// turns with the clients.
 priv fn Compositor.collect_pipe(mut c: Compositor, mut poller: std.sys.Poller, pipe: std.os.Fd, timeout_ms: u32) -> std.bytes.Bytes
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, ScmSys, SocketIo, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     // Waiting apart from `poller` keeps a ready descriptor of the caller's from turning this into a busy loop.
     let idle = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut idle) ?? () }
@@ -1963,7 +1963,7 @@ priv fn decode_request(interface: str, version: u32, opcode: u16, mut r: WireRea
 
 /// Handles every message `client` has buffered, until none is left or one is a violation.
 priv fn Compositor.pump_client(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } {
     while c.server.next_message(client) is .Some(header) {
         if (try c.handle_message(mut poller, client, header, mut out)) is .Err(e) {
             c.server.send_protocol_error(mut poller, client, e.object, e.code, e.message)
@@ -1972,7 +1972,7 @@ priv fn Compositor.pump_client(mut c: Compositor, mut poller: std.sys.Poller, cl
 }
 
 priv fn Compositor.handle_message(mut c: Compositor, mut poller: std.sys.Poller, client: ClientId, header: WireHeader, mut out: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { Fault } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { Fault } {
     let (at, message) = {
         let .Some(conn) = c.server.client_view(client) else { return }
         let .Some(entry) = conn.objects.get_view(header.object_id) else { fail bad_object(header.object_id) }
@@ -2254,7 +2254,7 @@ priv fn compositor_region_arg(c: Compositor, client: ClientId, named: Option<u32
     }
 }
 
-priv fn Compositor.on_shm(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmRequest) needs { std.sys.Fs, ScmSys } fails { Fault } {
+priv fn Compositor.on_shm(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlShmRequest) needs { std.sys.Fs, ScmSys, std.os.Libc } fails { Fault } {
     match q {
         .CreatePool { id, fd, size } => {
             let made = try c.shm.create_pool_fd(move std.os.from_raw(fd), size)
@@ -2373,7 +2373,7 @@ priv fn put_dmabuf_formats(mut w: WireWriter, obj: u32, version: u32, formats: V
 }
 
 priv fn Compositor.on_dmabuf(mut c: Compositor, at: Target, q: bwl.proto.linux_dmabuf_v1.ZwpLinuxDmabufV1Request)
-    needs { SocketIo, ScmSys } fails { Fault } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     match q {
         .Destroy => compositor_drop_object(mut c, at)
         .CreateParams(id) => {
@@ -2391,7 +2391,7 @@ priv fn Compositor.on_dmabuf(mut c: Compositor, at: Target, q: bwl.proto.linux_d
 }
 
 /// Creates the feedback object `id` and sends it all there is to say: one tranche of every format.
-priv fn Compositor.send_feedback(mut c: Compositor, at: Target, id: u32) needs { SocketIo, ScmSys } fails { Fault } {
+priv fn Compositor.send_feedback(mut c: Compositor, at: Target, id: u32) needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     compositor_add_object(mut c, at.client, id, bwl.proto.linux_dmabuf_v1.ZWP_LINUX_DMABUF_FEEDBACK_V1_INTERFACE, at.version, 0)?
     let table = std.bytes.Bytes.new()
     let indices = std.bytes.Bytes.new()
@@ -3641,7 +3641,7 @@ priv fn move_popup(mut t: SurfaceTable, surface: SurfaceId, geometry: Rect) {
     }
 }
 
-priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSeatRequest) needs { SocketIo, ScmSys } fails { Fault } {
+priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.WlSeatRequest) needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     let client = at.client
     let seat_tag = at.tag
     match q {
@@ -3663,7 +3663,7 @@ priv fn Compositor.on_seat(mut c: Compositor, at: Target, q: bwl.proto.wayland.W
 }
 
 /// Sends a new keyboard the keymap of its World, in a sealed file of its own, and its repeat rate.
-priv fn Compositor.send_keymap(mut c: Compositor, at: Target, si: u64, keyboard: u32) needs { SocketIo, ScmSys } fails { Fault } {
+priv fn Compositor.send_keymap(mut c: Compositor, at: Target, si: u64, keyboard: u32) needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     let .Some(home) = compositor_home(c, at.client) else { return }
     let (rate, delay_ms) = c.worlds[home].repeat_info(si)
     let text = std.bytes.of_str(world_keymap_text(c, home, si))
@@ -3799,7 +3799,7 @@ priv fn Compositor.on_data_device(mut c: Compositor, at: Target, q: bwl.proto.wa
 }
 
 priv fn Compositor.on_data_offer(mut c: Compositor, mut poller: std.sys.Poller, at: Target, q: bwl.proto.wayland.WlDataOfferRequest)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs } fails { Fault } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.os.Libc } fails { Fault } {
     match q {
         .Receive { mime_type, fd } => compositor_paste(mut c, mut poller, at, mime_type, fd)
         .Destroy => {
@@ -3824,7 +3824,7 @@ priv fn Compositor.on_data_offer(mut c: Compositor, mut poller: std.sys.Poller, 
 /// Handles `wl_data_offer.receive`: gives `fd`, which it owns, the selection's bytes, or passes it to the
 /// client that has them. An offer that is no longer the selection yields nothing.
 priv fn compositor_paste(mut c: Compositor, mut poller: std.sys.Poller, at: Target, mime: str, fd: i32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.os.Libc } {
     if compositor_offered_source(c, at) is .Some(source) {
         if source.mime_types.contains(mime) { compositor_ask_source(mut c, source, mime, fd) } else { SocketIo.close_fd(fd) }
         return
@@ -3867,7 +3867,7 @@ priv fn compositor_paste(mut c: Compositor, mut poller: std.sys.Poller, at: Targ
 
 /// Continues the transfer `event` belongs to. Returns whether the event was a transfer's.
 priv fn Compositor.advance_transfer(mut c: Compositor, mut poller: std.sys.Poller, event: std.sys.PollEvent) -> bool
-    needs { std.sys.Poll, SocketIo, std.sys.Fs } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.os.Libc } {
     let raw = event.token.raw
     if raw < TRANSFER_TOKEN_BASE || raw - TRANSFER_TOKEN_BASE >= c.next_transfer { return false }
     let id = raw - TRANSFER_TOKEN_BASE
@@ -3887,7 +3887,7 @@ priv fn Compositor.advance_transfer(mut c: Compositor, mut poller: std.sys.Polle
 }
 
 /// Writes `bytes` to a descriptor the caller keeps, and says whether that worked.
-priv fn write_fd(raw: i32, bytes: [u8]) -> bool needs { std.sys.Fs } {
+priv fn write_fd(raw: i32, bytes: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     (try std.sys.Fs.write_all(fd, bytes)).is_ok()

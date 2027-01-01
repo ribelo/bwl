@@ -71,7 +71,7 @@ priv fn bind_as(p: TestPeer, name: u32, interface: str, version: u32, id: u32) n
 
 /// Connects to `path` and binds what the World there offers under the IDs of [[peer_bind_all]].
 priv fn join_world(mut c: Compositor, mut poller: std.sys.Poller, path: str, mut seen: Vec<CompositorEvent>) -> TestPeer
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError } {
     let p = peer_connect(path)?
     peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_get_registry(mut w, WL_DISPLAY_ID, PEER_REGISTRY) }?
     peer_turn(mut c, mut poller, mut seen)?
@@ -101,7 +101,7 @@ priv fn join_world(mut c: Compositor, mut poller: std.sys.Poller, path: str, mut
 
 /// Maps window 20 of 4 by 4 pixels, showing buffer 31.
 priv fn map_window(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>) -> PeerWindow
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     let w = peer_toplevel(p, 20, "w")?
     peer_buffer(p, c"bwl-world", 30, 4, 4, 0xff10_2030)?
     peer_turn(mut c, mut poller, mut seen)?
@@ -447,7 +447,7 @@ priv fn still_open(mut p: TestPeer) -> bool needs { ScmSys } fails { std.os.Errn
 }
 
 /// Goes over the quota [[quota_for]] sets for `what` by a little.
-priv fn overspend(p: TestPeer, what: QuotaExceeded) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn overspend(p: TestPeer, what: QuotaExceeded) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     match what {
         .Objects => peer_send(p) { mut w =>
             try { for id in 100..140u32 { bwl.proto.wayland.encode_wl_compositor_create_region(mut w, PEER_COMPOSITOR, id)? } }
@@ -487,7 +487,7 @@ priv fn quota_for(what: QuotaExceeded) -> ClientQuota {
 /// Runs a client into its quota of `what`, and says whether the compositor told it why. A
 /// client of the same World and one of another go on.
 priv fn run_into(what: QuotaExceeded) -> bool
-    needs { std.sys.Poll, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, ScmSys, SocketIo, DmabufBackend }
+    needs { std.sys.Poll, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, ScmSys, SocketIo, DmabufBackend, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
     let dir = short_dir_open("wq")?
     defer short_dir_close(move dir)
@@ -718,7 +718,7 @@ test "worlds: a waiting commit keeps the state around it apart, and mistakes in 
 
 /// Runs turns at `now_ms` and says how many of the callbacks from `first` to `end` have fired.
 priv fn fired_at(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, now_ms: u32, first: u32, end: u32) -> u64
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError } {
     peer_turn_at(mut c, mut poller, now_ms)?
     assert peer_read(mut p)?
     peer_fired(p, first, end)
@@ -969,7 +969,7 @@ test "worlds: a timeline's points lift the commits up to them and no later one" 
 }
 
 /// Adds 1 to the eventfd `raw`, as the kernel does when its point is reached.
-priv fn signal(raw: i32) needs { std.sys.Fs } {
+priv fn signal(raw: i32) needs { std.sys.Fs, std.os.Libc } {
     assert write_fd(raw, [1, 0, 0, 0, 0, 0, 0, 0])
 }
 
@@ -1115,7 +1115,7 @@ priv fn held_by(c: Compositor, client: u64) -> u64 {
 /// Opens the Worlds with `quota`, with a client in each of the agents' Worlds that has surfaces 90 to 92, and
 /// has the first run into it as `play` says: `spread` over two surfaces or all on one.
 priv fn fill_queue(quota: ClientQuota, spread: bool, limit: u64)
-    needs { std.sys.Poll, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, ScmSys, SocketIo, DmabufBackend }
+    needs { std.sys.Poll, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, ScmSys, SocketIo, DmabufBackend, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
     let dir = short_dir_open("wh")?
     defer short_dir_close(move dir)
@@ -1485,7 +1485,7 @@ priv fn Fuzzer.shape(mut f: Fuzzer, shape: Shape, mut out: WireWriter) {
 
 /// Opens one more window, or a popup of one, the proper way.
 priv fn Fuzzer.map(mut f: Fuzzer, mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } {
     let id = f.next_id + 1
     f.next_id += 5
     let (above, rules) = (f.pick("xdg_surface"), f.pick("xdg_positioner"))
@@ -1537,7 +1537,7 @@ priv fn Fuzzer.send(mut f: Fuzzer, mut w: WireWriter, broken: bool) needs { ScmS
 
 /// Does what an owner of the compositor may do between steps, to whatever windows there are.
 priv fn meddle(mut c: Compositor, mut poller: std.sys.Poller, mut rng: std.rand.Rng, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } {
     let worlds = [AGENT_A, AGENT_B]
     let world = worlds[rng.below(2)]
     let at = Fixed.from_int(rng.below(10).to_i32() - 1)

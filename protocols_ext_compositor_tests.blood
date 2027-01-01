@@ -52,7 +52,7 @@ priv fn open_desktop(config: CompositorConfig, mut poller: std.sys.Poller) -> Co
 
 /// [[join_world]] with the desktop globals the World has.
 priv fn join_desktop(mut c: Compositor, mut poller: std.sys.Poller, path: str, mut seen: Vec<CompositorEvent>) -> TestPeer
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError } {
     let p = join_world(mut c, mut poller, path, mut seen)?
     for g in live_globals(p)? {
         if g.0 >= DESKTOP_GLOBAL_BASE && g.0 < EXTENSION_GLOBAL_BASE { bind_as(p, g.0, g.1, g.2, 100 + g.0 - DESKTOP_GLOBAL_BASE)? }
@@ -150,7 +150,7 @@ test "desktop: each World has the globals its policy allows, and a forged bind e
 }
 
 /// Gives surface 20 the sync object 200, and imports timeline 201.
-priv fn peer_sync(p: TestPeer) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn peer_sync(p: TestPeer) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let memfd = memfd_from_bytes(c"bwl-timeline", [1], false)?
     defer std.sys.Net.close_quiet(move memfd)
     let raw = memfd.borrow().raw_fd()
@@ -546,7 +546,7 @@ test "desktop: layer surfaces refuse what their protocol forbids" {
 
 /// Locks with the object 60, and gives the output the lock surface 61, showing the buffer of the output's size.
 priv fn peer_lock(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     peer_send(p) { mut w =>
         try {
             bwl.proto.ext_session_lock_v1.encode_ext_session_lock_manager_v1_lock(mut w, D_LOCKS, 60)?
@@ -1263,7 +1263,7 @@ test "desktop: background effect survives a commit blocker and role renewal with
 
 /// Asks offer `id`, through `ask`, for its bytes and lets the peer `source` write `text` when it is told to send.
 priv fn passes(mut c: Compositor, mut poller: std.sys.Poller, mut source: TestPeer, text: str, mut seen: Vec<CompositorEvent>, ask: (i32) -> Result<(), std.os.Errno>) -> bool
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError } {
     let (reader, writer) = scm_pipe_nonblock()?
     defer std.sys.Net.close_quiet(move reader)
     let asked = ask(writer.borrow().raw_fd())
@@ -1443,7 +1443,7 @@ test "desktop: on a desktop the primary selection follows the keyboard, and only
 
 /// Presses the button on `window` and starts a drag of source 50, with the icon 52 and types to copy or move.
 priv fn peer_drag(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound, CompositorError } {
     c.inject_pointer_button(window, 1, BUTTON, true, Fixed.from_int(1), Fixed.from_int(1))?
     peer_turn(mut c, mut poller, mut seen)?
     assert peer_read(mut p)?
@@ -1936,7 +1936,7 @@ test "desktop: idle timers stop for inhibitors on show, and shortcut inhibitors 
 }
 
 /// Gives virtual keyboard `id` a keymap that holds `text`.
-priv fn peer_keymap(p: TestPeer, id: u32, text: str) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn peer_keymap(p: TestPeer, id: u32, text: str) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let bytes = std.bytes.of_str(text)
     bytes.push(0)
     let memfd = memfd_from_bytes(c"bwl-vk", bytes, true)?
@@ -2108,7 +2108,7 @@ test "desktop: what a window asks of the desktop reaches the owner, and the answ
 /// Maps a layer surface of 8 by 8 on `output`: `wl_surface` `id` and, for its own object, `id + 1`. `keyboard` is its
 /// interactivity. The peer is the last client that connected.
 priv fn peer_layer(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, id: u32, output: Option<u32>, keyboard: u32, mut seen: Vec<CompositorEvent>) -> SurfaceId
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     let client = c.server.next_client_id - 1
     if id_of(c, client, id).raw == 0 {
         peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_compositor_create_surface(mut w, PEER_COMPOSITOR, id) }?
@@ -2139,7 +2139,7 @@ priv fn focus_of(c: Compositor, world: WorldId, client: u64) -> Option<SurfaceId
 }
 
 /// Asks for the bytes of an offer of the primary selection or of data control.
-priv fn ask_offer(p: TestPeer, offer: u32, control: bool) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn ask_offer(p: TestPeer, offer: u32, control: bool) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let sink = memfd_from_bytes(c"bwl-sink", [1], false)?
     defer std.sys.Net.close_quiet(move sink)
     let raw = sink.borrow().raw_fd()
@@ -2153,7 +2153,7 @@ priv fn ask_offer(p: TestPeer, offer: u32, control: bool) needs { ScmSys, std.sy
 /// Joins with a mapped window 20 that has an object of every protocol that follows the focus or the output, and a
 /// surface 66 without content.
 priv fn join_property(mut c: Compositor, mut poller: std.sys.Poller, path: str, mut seen: Vec<CompositorEvent>) -> TestPeer
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Unix, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     let p = join_desktop(mut c, mut poller, path, mut seen)?
     map_window(mut c, mut poller, mut p, mut seen)?
     peer_send(p) { mut w =>
@@ -3099,7 +3099,7 @@ priv fn write_desktop_request(mut f: DesktopFuzzer, line: str, mut out: WireWrit
 
 /// Maps a layer surface or, now and then, locks with a lock surface, the proper way.
 priv fn DesktopFuzzer.show(mut f: DesktopFuzzer, mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError } {
     let id = f.next_id + 1
     f.next_id += 6
     let locks = f.rng.below(4) == 0
@@ -3142,7 +3142,7 @@ priv fn DesktopFuzzer.show(mut f: DesktopFuzzer, mut c: Compositor, mut poller: 
 
 /// Plays the owner: answers what is asked, moves the pointer and types, at random.
 priv fn play_owner(mut c: Compositor, mut poller: std.sys.Poller, mut rng: std.rand.Rng, world: WorldId, mut seen: Vec<CompositorEvent>) -> u64
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } {
     let events = c.take_desktop_events()
     for e in events {
         match e {
@@ -3313,7 +3313,7 @@ test "desktop fuzz: no request to any desktop object, however wrong, ends more t
 
 /// Runs the desktop's Worlds for `argv` until it exits, or fails after ten seconds. Returns what it printed.
 priv fn listing_of(argv: Vec<str>, world: str) -> str
-    needs { std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, SocketIo, ScmSys, DmabufBackend }
+    needs { std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, SocketIo, ScmSys, DmabufBackend, std.os.Libc }
     fails { std.sys.IoError, CompositorError, std.Malformed, std.NotFound } {
     let dir = short_dir_open("li")?
     defer short_dir_close(move dir)
@@ -3841,7 +3841,7 @@ test "color management: protocol errors name the responsible object and disconne
     }
 }
 
-priv fn peer_icc(p: TestPeer, creator: u32, image: u32, bytes: [u8]) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn peer_icc(p: TestPeer, creator: u32, image: u32, bytes: [u8]) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let file = memfd_from_bytes(c"bwl-color-icc", bytes, true)?
     defer std.sys.Net.close_quiet(move file)
     let raw = file.borrow().raw_fd()

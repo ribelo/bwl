@@ -36,7 +36,7 @@ test "ShmFormat maps the two wl_shm formats and refuses the rest" {
 }
 
 test "a memfd pool blits exact XRGB and premultiplied ARGB pixels, and frees its memfd" {
-    provide { std.sys.SystemFs, bwl.ScmSys } {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
         {
             let s = ShmStore.new()
             defer ShmStore.close(move s)
@@ -86,7 +86,7 @@ test "blending onto a translucent canvas weighs both colours, and clamps invalid
 }
 
 test "a destroyed pool stays readable until its last buffer goes, then is closed" {
-    provide { std.sys.SystemFs, bwl.ScmSys } {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let data = shm_words([0x00010203, 0x00040506])
@@ -181,7 +181,7 @@ test "resizing a pool made from bytes keeps them and adds zeroes" {
 }
 
 test "create_pool refuses bad sizes and short files, and closes the descriptor" {
-    provide { std.sys.SystemFs, bwl.ScmSys } {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let data = shm_words([0])
@@ -422,7 +422,7 @@ test "every alpha and colour blends exactly over transparent, translucent and op
 }
 
 test "a clipped, padded buffer draws the same from a descriptor as from bytes, and only inside its rectangle" {
-    provide { std.sys.SystemFs, bwl.ScmSys } {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         // 31x9 pixels at offset 12 with 5 pixels of padding a row, the last row without any.
@@ -496,7 +496,7 @@ priv fn numbers(c: PixelCanvas) -> Vec<u8> {
 }
 
 test "viewports and scales crop, enlarge and shrink to exact pixels, from descriptors and from bytes" {
-    provide { std.sys.SystemFs, bwl.ScmSys } {
+    provide { std.sys.SystemFs, bwl.ScmSys, std.os.Libc } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         // 4 by 2 pixels numbered from 1, with one pixel of padding a row, which must never show.
@@ -618,7 +618,7 @@ priv fn report_latency(what: str, times: [u64]) needs { std.sys.Stdio } {
 }
 
 test "latency of compositing a 1280x800 Argb8888 window, opaque inside a translucent 4 px border" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, bwl.ScmSys } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, bwl.ScmSys, std.os.Libc } {
         let s = ShmStore.new()
         defer ShmStore.close(move s)
         let data: Vec<u8> = Vec.with_capacity(4_096_000)

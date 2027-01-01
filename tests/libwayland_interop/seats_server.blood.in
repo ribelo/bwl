@@ -3,7 +3,7 @@ namespace bwl
 priv fn seat_two() -> SeatConfig { SeatConfig { id: SeatId { raw: 2 }, name: "seat2" } }
 
 priv fn phase(mut c: Compositor, title: str, windows: Vec<SurfaceId>, client: ClientId)
-    needs { SocketIo, ScmSys } fails { CompositorError } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     if windows.len() != 3 { fail .InvalidInput { detail: "expected three mapped windows" } }
     let point = Fixed { raw: 256 }
     for i in 0..3 {

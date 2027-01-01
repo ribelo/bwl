@@ -4,7 +4,7 @@ Pure-Blood Wayland protocol and compositor library (`namespace bwl`), replacing 
 
 ## Dev environment & verification
 
-Enter the Nix devShell (provides pinned Blood `0.0.28`, `clang`, `wayland.xml`, `wayland-protocols`, `wlr-protocols`, `virtual-keyboard-unstable-v1.xml`, `wayland-info`):
+Enter the Nix devShell (provides pinned Blood `0.0.30`, `clang`, `wayland.xml`, `wayland-protocols`, `wlr-protocols`, `virtual-keyboard-unstable-v1.xml`, `wayland-info`):
 
 ```sh
 nix develop --accept-flake-config -c blood test

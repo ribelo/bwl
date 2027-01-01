@@ -374,7 +374,7 @@ priv fn focus_events(p: TestPeer) -> (u64, u64, u64, u64) {
 
 /// Shows a second window, 40, of a client whose first is mapped.
 priv fn map_second(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>) -> SurfaceId
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     let w = peer_toplevel(p, 40, "second")?
     peer_buffer(p, c"second", 45, 4, 4, 0xff00_0011)?
     peer_turn(mut c, mut poller, mut seen)?

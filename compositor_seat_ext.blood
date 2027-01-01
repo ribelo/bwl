@@ -214,7 +214,7 @@ priv fn decode_seat_ext(interface: str, version: u32, opcode: u16, mut r: WireRe
 }
 
 priv fn compositor_on_seat_ext(mut c: Compositor, mut poller: std.sys.Poller, at: Target, request: SeatExtRequest)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys } fails { Fault } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, std.os.Libc } fails { Fault } {
     match request {
         .TextInputManager(q) => compositor_on_text_input_manager(mut c, at, q)?
         .TextInput(q) => compositor_on_text_input(mut c, at, q)?
@@ -586,7 +586,7 @@ pub fn Compositor.lease_commit_text(mut c: Compositor, surface: SurfaceId, text:
 }
 
 /// Temporary XKB keys are wire-only: never press keys in the shared physical seat state.
-pub fn Compositor.lease_commit_keymap(mut c: Compositor, surface: SurfaceId, text: str) -> bool needs { SocketIo, ScmSys } fails { CompositorError } {
+pub fn Compositor.lease_commit_keymap(mut c: Compositor, surface: SurfaceId, text: str) -> bool needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let .Some(target) = c.lease_target(surface, text)? else { return false }
     let (at, client) = target
     let keyboards = c.worlds[at].seats[0].seat.keyboards_of(client)
@@ -1211,7 +1211,7 @@ priv fn compositor_on_virtual_keyboard_manager(mut c: Compositor, at: Target, q:
 }
 
 priv fn compositor_on_virtual_keyboard(mut c: Compositor, at: Target, q: bwl.proto.virtual_keyboard_v1.ZwpVirtualKeyboardV1Request)
-    needs { SocketIo, ScmSys } fails { Fault } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { Fault } {
     let .Some(i) = c.desktop.keyboards.find_index({ k => is_target(k.of, at) }) else {
         if q is .Destroy { compositor_drop_object(mut c, at) }
         if q is .Keymap { fd, .. } { SocketIo.close_fd(fd) }
@@ -1280,7 +1280,7 @@ priv fn Compositor.typing_focus(c: Compositor, si: u64, client: ClientId) -> Opt
 }
 
 /// Gives the keyboards of `client` the keymap of the virtual keyboard at `i`.
-priv fn Compositor.lend_keymap(mut c: Compositor, i: u64, client: ClientId) needs { SocketIo, ScmSys } {
+priv fn Compositor.lend_keymap(mut c: Compositor, i: u64, client: ClientId) needs { SocketIo, ScmSys, std.os.Libc } {
     if c.desktop.keyboards[i].lent == .Some(client) { return }
     let tag = c.desktop.keyboards[i].seat_tag
     for k in mut c.desktop.keyboards {
@@ -1292,7 +1292,7 @@ priv fn Compositor.lend_keymap(mut c: Compositor, i: u64, client: ClientId) need
     c.desktop.keyboards[i].lent = .Some(client)
 }
 
-priv fn Compositor.replace_keymap(mut c: Compositor, client: ClientId, tag: u64, text: Vec<u8>) needs { SocketIo, ScmSys } {
+priv fn Compositor.replace_keymap(mut c: Compositor, client: ClientId, tag: u64, text: Vec<u8>) needs { SocketIo, ScmSys, std.os.Libc } {
     let .Some(at) = compositor_home(c, client) else { return }
     let .Some(si) = compositor_bound_seat(c, client, tag) else { return }
     let size = text.len().to_u32()
@@ -1327,7 +1327,7 @@ priv fn compositor_release_keys(mut c: Compositor, i: u64) needs { SocketIo } {
 
 /// Gives clients their own keymap back once no key of a virtual keyboard is down, since keys injected next mean
 /// what that one says.
-priv fn compositor_return_keymaps(mut c: Compositor) needs { SocketIo, ScmSys } {
+priv fn compositor_return_keymaps(mut c: Compositor) needs { SocketIo, ScmSys, std.os.Libc } {
     for i in 0..c.desktop.keyboards.len() {
         if c.desktop.keyboards[i].pressed.is_empty() { compositor_return_keymap(mut c, i) }
     }
@@ -1335,7 +1335,7 @@ priv fn compositor_return_keymaps(mut c: Compositor) needs { SocketIo, ScmSys } 
 }
 
 /// Gives the client that has the keymap of the virtual keyboard at `i` its own back.
-priv fn compositor_return_keymap(mut c: Compositor, i: u64) needs { SocketIo, ScmSys } {
+priv fn compositor_return_keymap(mut c: Compositor, i: u64) needs { SocketIo, ScmSys, std.os.Libc } {
     let .Some(client) = c.desktop.keyboards[i].lent else { return }
     c.desktop.keyboards[i].lent = .None
     let .Some(at) = compositor_home(c, client) else { return }

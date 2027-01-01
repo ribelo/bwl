@@ -50,7 +50,7 @@ priv fn peer_connect(path: str) -> TestPeer needs { std.sys.Unix, std.sys.Net } 
 }
 
 /// Closes the peer's socket and every descriptor it was sent.
-priv fn peer_close(mut p: TestPeer) needs { std.sys.Net } {
+priv fn peer_close(mut p: TestPeer) needs { std.sys.Net, std.os.Libc } {
     if p.sock >= 0 {
         std.sys.Net.close_quiet(move std.os.from_raw(p.sock))
     }
@@ -101,7 +101,7 @@ priv fn peer_read(mut p: TestPeer) -> bool needs { ScmSys } fails { std.os.Errno
 
 /// Lets the compositor handle what was sent and answer it, collecting its events.
 priv fn peer_turn(mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<CompositorEvent>)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     let out: Vec<CompositorEvent> = []
     for _ in 0..4 {
         c.step(mut poller, .Some(0), PEER_NOW_MS, mut out)?
@@ -154,7 +154,7 @@ priv fn peer_bind_all(p: TestPeer) needs { ScmSys } fails { std.os.Errno } {
 
 /// Creates pool `id` over a new memfd called `name` holding `count` pixels of `pixel`, and buffer `id + 1` as
 /// `width` by `height` of them.
-priv fn peer_buffer(p: TestPeer, name: std.ffi.CStr, id: u32, width: i32, height: i32, pixel: u32) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn peer_buffer(p: TestPeer, name: std.ffi.CStr, id: u32, width: i32, height: i32, pixel: u32) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let pixels: Vec<u8> = []
     for _ in 0..width * height { pixels.push_u32_le(pixel) }
     let size = pixels.len().to_i32()
@@ -219,7 +219,7 @@ priv fn peer_states(p: TestPeer, toplevel: u32) -> Vec<u32> fails { WireError, s
 }
 
 /// Creates pool `id` of the pixels `words` and buffer `id + 1` as `width` by `height` of them.
-priv fn peer_picture(p: TestPeer, id: u32, width: i32, height: i32, words: [u32]) needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+priv fn peer_picture(p: TestPeer, id: u32, width: i32, height: i32, words: [u32]) needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let memfd = memfd_from_bytes(c"bwl-comp-picture", shm_words(words), false)?
     defer std.sys.Net.close_quiet(move memfd)
     let raw = memfd.borrow().raw_fd()
@@ -559,7 +559,7 @@ priv fn peer_attach(p: TestPeer, surface: u32, buffer: Option<u32>) needs { ScmS
 
 /// Lets the compositor handle what was sent; the rectangles of each damage it reports.
 priv fn peer_damage_seen(mut c: Compositor, mut poller: std.sys.Poller) -> Vec<Vec<Rect>>
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     let seen: Vec<CompositorEvent> = []
     peer_turn(mut c, mut poller, mut seen)?
     let out: Vec<Vec<Rect>> = []
@@ -906,7 +906,7 @@ priv fn assert_pointer(p: TestPeer, surface: u32, x: i32, y: i32) fails { WireEr
 
 /// Clicks at `aim` of `window` and asserts that `hit` gets it: a surface and the point in it.
 priv fn assert_click(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, aim: (i32, i32), hit: (u32, i32, i32))
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
     let seen: Vec<CompositorEvent> = []
     let button = bwl.proto.wayland.WL_POINTER_EVT_BUTTON
     let before = peer_count(p, PEER_POINTER, button)
@@ -1101,7 +1101,7 @@ test "compositor: clicks pass through what an input region leaves out, from the 
 
 /// Moves the pointer and lets the client see it.
 priv fn drag_to(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, x: i32, y: i32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, CompositorError } {
     let seen: Vec<CompositorEvent> = []
     c.inject_pointer_move(window, 1, Fixed.from_int(x), Fixed.from_int(y))?
     peer_turn(mut c, mut poller, mut seen)?
@@ -1110,7 +1110,7 @@ priv fn drag_to(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, 
 
 /// Presses or releases a button and lets the client see it.
 priv fn press_at(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, window: SurfaceId, button: u32, pressed: bool, x: i32, y: i32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend }
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, WireError, CompositorError, std.NotFound } {
     let seen: Vec<CompositorEvent> = []
     c.inject_pointer_button(window, 1, button, pressed, Fixed.from_int(x), Fixed.from_int(y))?
@@ -1406,7 +1406,7 @@ test "compositor: pastes reach a client from the compositor and from another cli
 
 /// Lets the compositor run at the time `now_ms`, collecting nothing.
 priv fn peer_turn_at(mut c: Compositor, mut poller: std.sys.Poller, now_ms: u32)
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     let out: Vec<CompositorEvent> = []
     for _ in 0..3 { c.step(mut poller, .Some(0), now_ms, mut out)? }
 }
@@ -1512,7 +1512,7 @@ priv fn open_count(link: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoErro
 
 /// Offers data source `source` as UTF-8 text and makes it the selection.
 priv fn copy_serial(mut c: Compositor, mut poller: std.sys.Poller, mut p: TestPeer, mut seen: Vec<CompositorEvent>) -> u32
-    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, SocketIo, std.sys.Fs, std.sys.Net, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     let win = peer_toplevel(p, 40, "copy")?
     peer_buffer(p, c"bwl-copy", 50, 4, 4, 0xff10_2030)?
     peer_turn(mut c, mut poller, mut seen)?
@@ -1536,7 +1536,7 @@ priv fn peer_copy(p: TestPeer, source: u32, serial: u32) needs { ScmSys } fails 
 /// Plays the client at `sock`, which stays open: waits to be asked for `source`, does a round trip first, and then writes `data` as most clients do: all at
 /// once, relying on the pipe to wait. Returns what the pipe is called.
 priv fn peer_answer_send(sock: i32, source: u32, data: [u8]) -> str
-    needs { std.sys.Poll, std.sys.Fs, std.sys.Net, ScmSys } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Net, ScmSys, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WireError, std.NotFound } {
     let p = TestPeer { sock, rx: [], fds: [], log: [] }
     host_until(mut p) { q => peer_count(q, source, bwl.proto.wayland.WL_DATA_SOURCE_EVT_SEND) == 1 }?
     peer_send(p) { mut w => try bwl.proto.wayland.encode_wl_display_sync(mut w, WL_DISPLAY_ID, 90) }?
@@ -1713,7 +1713,7 @@ test "compositor: text, modifiers and pointer input arrive as the client's versi
 }
 
 /// The whole file behind `raw`, which stays open, as text.
-priv fn peer_text(raw: i32) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn peer_text(raw: i32) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let map = {
         let fd = std.os.from_raw(raw)
         defer { let _ = std.os.into_raw(move fd) }
@@ -1809,7 +1809,7 @@ test "compositor: a unicode keymap reaches every keyboard of its client, between
 priv const TEST_KEYMAP: str = "xkb_keymap { xkb_symbols { include \"pc+pl\" }; };"
 
 /// Asserts that the newest keymap of `keyboard` is `want` in the peer's newest descriptor, with its size.
-priv fn assert_keymap(p: TestPeer, keyboard: u32, want: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, WireError, std.NotFound } {
+priv fn assert_keymap(p: TestPeer, keyboard: u32, want: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, WireError, std.NotFound } {
     let keymap = bwl.proto.wayland.WL_KEYBOARD_EVT_KEYMAP
     assert peer_arg(p, keyboard, keymap, 0)? == bwl.proto.wayland.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
     assert peer_arg(p, keyboard, keymap, 1)?.to_u64() == want.len() + 1
@@ -2700,7 +2700,7 @@ priv const PEER_DMABUF: u32 = 16
 
 /// Adds plane `plane` of a new memfd called `name`, holding `words`, to the parameters `params`.
 priv fn peer_plane(p: TestPeer, params: u32, plane: u32, name: std.ffi.CStr, words: [u32], stride: u32)
-    needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     let memfd = memfd_from_bytes(name, shm_words(words), false)?
     defer std.sys.Net.close_quiet(move memfd)
     let raw = memfd.borrow().raw_fd()
@@ -2709,7 +2709,7 @@ priv fn peer_plane(p: TestPeer, params: u32, plane: u32, name: std.ffi.CStr, wor
 
 /// Creates the parameters `params` and of them buffer `buffer`: `width` by `height` pixels of `words`.
 priv fn peer_dmabuf(p: TestPeer, params: u32, buffer: u32, name: std.ffi.CStr, width: i32, height: i32, words: [u32])
-    needs { ScmSys, std.sys.Net } fails { std.os.Errno } {
+    needs { ScmSys, std.sys.Net, std.os.Libc } fails { std.os.Errno } {
     peer_send(p) { mut w => try bwl.proto.linux_dmabuf_v1.encode_zwp_linux_dmabuf_v1_create_params(mut w, PEER_DMABUF, params) }?
     peer_plane(p, params, 0, name, words, (width * 4).to_u32())?
     peer_send(p) { mut w =>
@@ -3136,7 +3136,7 @@ priv fn distinct_colours(canvas: PixelCanvas, limit: u64) -> u64 {
 
 /// Steps until no window changed for a quarter of a second, or `limit_ns` passed.
 priv fn settle(mut c: Compositor, mut poller: std.sys.Poller, mut seen: Vec<CompositorEvent>, limit_ns: u64)
-    needs { std.sys.Clock, std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend } fails { std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Poll, SocketIo, std.sys.Fs, ScmSys, DmabufBackend, std.os.Libc } fails { std.sys.IoError } {
     let out: Vec<CompositorEvent> = []
     let start = std.sys.Clock.now()
     let changed = start

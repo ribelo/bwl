@@ -12,9 +12,12 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["bwl_scm_*"]
-        linux: Link {
-            c_sources: ["c/scm_rights.c"]
-            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["c/scm_rights.c"]
+                c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra"]
+            }
+        ]
     }
 }

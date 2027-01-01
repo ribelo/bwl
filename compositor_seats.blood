@@ -132,7 +132,7 @@ pub fn Compositor.add_seat(mut c: Compositor, world: WorldId, config: SeatConfig
 }
 
 /// An old wl_seat and its children remain valid protocol objects, but cannot address any new seat.
-pub fn Compositor.remove_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo, ScmSys } fails { CompositorError } {
+pub fn Compositor.remove_seat(mut c: Compositor, world: WorldId, seat: SeatId) needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let at = compositor_known_world(c, world)?
     if c.worlds[at].suspended { fail .WorldFrozen { world } }
     if seat == PRIMARY_SEAT { fail .InvalidInput { detail: "cannot remove the primary seat" } }
@@ -147,7 +147,7 @@ pub fn Compositor.remove_seat(mut c: Compositor, world: WorldId, seat: SeatId) n
 
 /// Override this seat's keymap, or resume inheriting the World keymap.
 pub fn Compositor.set_seat_keymap(mut c: Compositor, world: WorldId, seat: SeatId, keymap: Option<str>)
-    needs { SocketIo, ScmSys } fails { CompositorError } {
+    needs { SocketIo, ScmSys, std.os.Libc } fails { CompositorError } {
     let at = compositor_known_world(c, world)?
     let si = world_known_seat(c.worlds[at], seat)?
     if keymap is .Some(text) { check_keymap(text)? }
@@ -207,7 +207,7 @@ pub fn Compositor.inject_seat(mut c: Compositor, seat: SeatId, surface: SurfaceI
 
 /// With a client filter only that connection leaves this seat (rehome). A global removal
 /// keeps the tag live through the last cancellation and withdraws the global afterwards.
-priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option<ClientId>) needs { SocketIo, ScmSys } {
+priv fn compositor_retire_seat(mut c: Compositor, at: u64, si: u64, only: Option<ClientId>) needs { SocketIo, ScmSys, std.os.Libc } {
     let world = c.worlds[at].config.id
     let seat = c.worlds[at].seats[si].config.id
     let tag = c.worlds[at].seats[si].seat_tag
@@ -298,7 +298,7 @@ priv fn Compositor.retire_inhibitors(mut c: Compositor, tag: u64, clients: Vec<C
 
 /// Seat bindings use the compositor-wide tag allocator. Only primary bindings are portable;
 /// give extra-seat bindings a tombstone so a round trip back cannot revive them.
-priv fn compositor_rebind_primary(mut c: Compositor, client: ClientId, from: u64, to: u64) needs { SocketIo, ScmSys } {
+priv fn compositor_rebind_primary(mut c: Compositor, client: ClientId, from: u64, to: u64) needs { SocketIo, ScmSys, std.os.Libc } {
     let old = c.worlds[from].seats[0].seat_tag
     let new = c.worlds[to].seats[0].seat_tag
     c.retire_popup_grabs(PRIMARY_SEAT, [client])

@@ -13,7 +13,7 @@ priv struct Engine {
 }
 
 /// Asks for a context on a new socket at `path`, as object [[CONTEXT]], and keeps nothing but the pipe.
-priv fn offer_context(p: TestPeer, path: str) -> Engine needs { ScmSys, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+priv fn offer_context(p: TestPeer, path: str) -> Engine needs { ScmSys, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600u32)?
     defer std.sys.Net.close_quiet(move listener)
     let (ended, hold) = scm_pipe_nonblock()?
